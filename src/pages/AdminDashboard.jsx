@@ -1,4 +1,3 @@
-
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
@@ -318,7 +317,6 @@ export default function AdminDashboard() {
       (error) => console.error("Staff listener error:", error)
     );
 
-    // Realtime active table sessions
     const unsubSessions = onSnapshot(
       sessionsCol,
       (snap) => {
@@ -508,43 +506,51 @@ export default function AdminDashboard() {
 
   // --------------------------------------------------
   // UPDATE ORDER AND CUSTOMER PUBLIC STATUS
-  // Uses orderStatus, not orderTracking.
   // --------------------------------------------------
 
   const updateOrderAndPublicStatus = async (orderId, newStatus) => {
     const orderRef = doc(db, "orders", orderId);
-    const orderSnap = await getDoc(orderRef);
 
-    if (!orderSnap.exists()) {
-      throw new Error("Order not found.");
-    }
+    await runTransaction(db, async (transaction) => {
+      const orderSnap = await transaction.get(orderRef);
 
-    const orderData = orderSnap.data();
-    const trackingToken = orderData.trackingToken;
-    const batch = writeBatch(db);
+      if (!orderSnap.exists()) {
+        throw new Error("Order not found.");
+      }
 
-    batch.update(orderRef, {
-      status: newStatus,
-      updatedAt: serverTimestamp(),
-    });
+      const orderData = orderSnap.data();
+      const trackingToken = orderData.trackingToken;
 
-    if (trackingToken) {
+      if (!trackingToken) {
+        throw new Error(
+          "This order has no tracking token. Customer live tracking cannot be updated."
+        );
+      }
+
       const statusRef = doc(db, "orderStatus", trackingToken);
-      const statusSnap = await getDoc(statusRef);
+      const statusSnap = await transaction.get(statusRef);
+
+      transaction.update(orderRef, {
+        status: newStatus,
+        updatedAt: serverTimestamp(),
+      });
 
       if (statusSnap.exists()) {
-        batch.update(statusRef, {
+        transaction.update(statusRef, {
           status: newStatus,
           updatedAt: serverTimestamp(),
         });
       } else {
-        console.warn(
-          `Public status document missing for order ${orderId}.`
-        );
+        transaction.set(statusRef, {
+          trackingToken,
+          orderId,
+          tableNumber: orderData.tableNumber || "",
+          status: newStatus,
+          createdAt: orderData.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       }
-    }
-
-    await batch.commit();
+    });
   };
 
   const handleStatusChange = async (orderId, newStatus) => {
@@ -557,7 +563,10 @@ export default function AdminDashboard() {
       });
     } catch (error) {
       console.error("Failed to update order status:", error);
-      alert(error.message || "Could not update order status. Try again.");
+
+      alert(
+        error.message || "Could not update order status. Try again."
+      );
     }
   };
 
@@ -567,9 +576,12 @@ export default function AdminDashboard() {
     try {
       await updateOrderAndPublicStatus(orderId, "Cancelled");
 
-      await logActivity("order_cancel", { orderId });
+      await logActivity("order_cancel", {
+        orderId,
+      });
     } catch (error) {
       console.error("Failed to cancel order:", error);
+
       alert(error.message || "Could not cancel order.");
     }
   };
@@ -1656,7 +1668,6 @@ export default function AdminDashboard() {
                     {[
                       "Pending",
                       "Preparing",
-                      "Ready",
                       "Served",
                       "Completed",
                       "Cancelled",
@@ -1835,7 +1846,6 @@ export default function AdminDashboard() {
                                 {[
                                   "Pending",
                                   "Preparing",
-                                  "Ready",
                                   "Served",
                                   "Completed",
                                   "Cancelled",
@@ -1950,8 +1960,8 @@ export default function AdminDashboard() {
 
                         <span
                           className={`cafe-availability ${item.available
-                              ? "available"
-                              : "unavailable"
+                            ? "available"
+                            : "unavailable"
                             }`}
                         >
                           {item.available
@@ -2373,8 +2383,8 @@ export default function AdminDashboard() {
                           <td>
                             <span
                               className={`cafe-role ${member.role === "admin"
-                                  ? "admin"
-                                  : "staff"
+                                ? "admin"
+                                : "staff"
                                 }`}
                             >
                               {member.role}

@@ -41,6 +41,13 @@ import { useNavigate } from "react-router-dom";
 
 const FINAL_STATUSES = ["Completed", "Cancelled"];
 
+const STATUS_OPTIONS = [
+  "Pending",
+  "Preparing",
+  "Served",
+  "Completed"
+];
+
 const StaffDashboard = () => {
   const navigate = useNavigate();
 
@@ -296,10 +303,12 @@ const StaffDashboard = () => {
 
     const handleFirstInteraction = () => {
       initializeAudio();
+
       document.removeEventListener(
         "click",
         handleFirstInteraction
       );
+
       document.removeEventListener(
         "touchstart",
         handleFirstInteraction
@@ -414,9 +423,6 @@ const StaffDashboard = () => {
       case "Preparing":
         return "bg-blue-100 text-blue-800 border-blue-200";
 
-      case "Ready":
-        return "bg-emerald-100 text-emerald-800 border-emerald-200";
-
       case "Served":
         return "bg-violet-100 text-violet-800 border-violet-200";
 
@@ -437,11 +443,7 @@ const StaffDashboard = () => {
 
   const updateOrderStatus = async (orderId, newStatus) => {
     const allowedStatuses = [
-      "Pending",
-      "Preparing",
-      "Ready",
-      "Served",
-      "Completed",
+      ...STATUS_OPTIONS,
       "Cancelled"
     ];
 
@@ -610,10 +612,6 @@ const StaffDashboard = () => {
     (order) => order.status === "Preparing"
   );
 
-  const readyOrders = orders.filter(
-    (order) => order.status === "Ready"
-  );
-
   const servedOrders = orders.filter(
     (order) => order.status === "Served"
   );
@@ -641,27 +639,12 @@ const StaffDashboard = () => {
       bg: "bg-blue-50"
     },
     {
-      label: "Ready",
-      value: readyOrders.length,
-      icon: CheckCircle,
-      color: "text-emerald-700",
-      bg: "bg-emerald-50"
-    },
-    {
       label: "Served",
       value: servedOrders.length,
       icon: Utensils,
       color: "text-violet-700",
       bg: "bg-violet-50"
     }
-  ];
-
-  const statusOptions = [
-    "Pending",
-    "Preparing",
-    "Ready",
-    "Served",
-    "Completed"
   ];
 
   // --------------------------------------------------
@@ -852,7 +835,7 @@ const StaffDashboard = () => {
           initial={{ opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.08 }}
-          className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4 mb-8"
+          className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-8"
         >
           {stats.map((stat) => {
             const Icon = stat.icon;
@@ -1024,11 +1007,7 @@ const StaffDashboard = () => {
                 <option value="all">All Status</option>
 
                 {[
-                  "Pending",
-                  "Preparing",
-                  "Ready",
-                  "Served",
-                  "Completed",
+                  ...STATUS_OPTIONS,
                   "Cancelled"
                 ].map((status) => (
                   <option key={status} value={status}>
@@ -1198,7 +1177,7 @@ const StaffDashboard = () => {
                             }
                             className="flex-1 min-w-0 px-2 py-2.5 bg-[#f7f3ed] border border-[#e8ddd1] rounded-xl text-[#493326] text-xs font-semibold"
                           >
-                            {statusOptions.map((status) => (
+                            {STATUS_OPTIONS.map((status) => (
                               <option key={status} value={status}>
                                 {status}
                               </option>
@@ -1308,7 +1287,7 @@ const StaffDashboard = () => {
                                   }
                                   className="max-w-[125px] px-2 py-2 bg-[#faf7f2] border border-[#e8ddd1] rounded-lg text-xs text-[#493326]"
                                 >
-                                  {statusOptions.map((status) => (
+                                  {STATUS_OPTIONS.map((status) => (
                                     <option key={status} value={status}>
                                       {status}
                                     </option>
@@ -1571,7 +1550,7 @@ const StaffDashboard = () => {
                       }}
                       className="w-full px-4 py-3 bg-white border border-[#e8ddd1] rounded-xl text-sm font-semibold text-[#493326] outline-none focus:border-[#a66a3f]"
                     >
-                      {statusOptions.map((status) => (
+                      {STATUS_OPTIONS.map((status) => (
                         <option key={status} value={status}>
                           {status}
                         </option>
