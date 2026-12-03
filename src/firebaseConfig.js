@@ -1,11 +1,10 @@
-// Import the functions you need from the SDKs you need
+
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { getAnalytics, isSupported } from "firebase/analytics";
 import { getFirestore } from "firebase/firestore";
 
-// Your web app's Firebase configuration (from Vite env)
-// Prioritize environment variables, fallback to hardcoded defaults
+// Firebase configuration from your .env file
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
@@ -16,42 +15,54 @@ const firebaseConfig = {
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
 };
 
-// Check if all required config values are present
-const isConfigValid = Object.values(firebaseConfig).every(value => value !== undefined);
+// Validate required Firebase configuration
+const requiredConfig = [
+  "apiKey",
+  "authDomain",
+  "projectId",
+  "storageBucket",
+  "messagingSenderId",
+  "appId",
+];
 
-// Fallback to hardcoded defaults if env variables are missing
-if (!isConfigValid) {
-  console.warn("Some Firebase config values are missing. Using fallback values.");
-  firebaseConfig.apiKey = firebaseConfig.apiKey || "AIzaSyC6rbrFkR1PAkkRhwUVas5ZZ_iDYwhpM6w";
-  firebaseConfig.authDomain = firebaseConfig.authDomain || "digital-menu-ordering-system.firebaseapp.com";
-  firebaseConfig.projectId = firebaseConfig.projectId || "digital-menu-ordering-system";
-  firebaseConfig.storageBucket = firebaseConfig.storageBucket || "digital-menu-ordering-system.firebasestorage.app";
-  firebaseConfig.messagingSenderId = firebaseConfig.messagingSenderId || "408240896877";
-  firebaseConfig.appId = firebaseConfig.appId || "1:408240896877:web:58c30074106e7b58863864";
-  firebaseConfig.measurementId = firebaseConfig.measurementId || "G-BJY037YJRC";
+const missingConfig = requiredConfig.filter(
+  (key) => !firebaseConfig[key]
+);
+
+if (missingConfig.length > 0) {
+  throw new Error(
+    `Missing Firebase configuration: ${missingConfig.join(", ")}`
+  );
 }
 
-// Initialize Firebase app once
-const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+// Initialize Firebase only once
+const app = getApps().length
+  ? getApps()[0]
+  : initializeApp(firebaseConfig);
 
-// Auth instance
+// Initialize Authentication
 const auth = getAuth(app);
-// Firestore instance
+
+// Initialize Firestore
 const db = getFirestore(app);
 
-// Analytics (guard for environment support)
-let analytics;
+// Initialize Analytics when supported
+let analytics = null;
+
 if (typeof window !== "undefined") {
-  try {
-    isSupported().then((supported) => {
+  isSupported()
+    .then((supported) => {
       if (supported) {
         analytics = getAnalytics(app);
       }
+    })
+    .catch((error) => {
+      console.warn("Firebase Analytics unavailable:", error);
     });
-  } catch (_) {
-    // no-op: analytics not supported
-  }
 }
+
+// Verify connected Firebase project
+console.log("Connected Firebase Project:", app.options.projectId);
 
 export { app, auth, analytics, db };
 export default firebaseConfig;

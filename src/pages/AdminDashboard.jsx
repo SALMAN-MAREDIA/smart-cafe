@@ -1,4 +1,5 @@
-giimport React, { useEffect, useMemo, useState, useMemo as useReactMemo } from "react";
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { db, app, auth } from "../firebaseConfig";
@@ -12,24 +13,54 @@ import {
   serverTimestamp,
   setDoc,
   getDoc,
-  query,
-  orderBy,
+  writeBatch,
+  runTransaction,
 } from "firebase/firestore";
-import { createUserWithEmailAndPassword } from "firebase/auth";
-import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  signOut,
+  onAuthStateChanged,
+} from "firebase/auth";
+import { initializeApp, deleteApp } from "firebase/app";
+import {
+  getStorage,
+  ref,
+  uploadBytesResumable,
+  getDownloadURL,
+} from "firebase/storage";
 import { generateOrderBillPDF } from "../utils/pdf";
 import QRCodeGenerator from "../components/QRCodeGenerator";
 
+const FINAL_STATUSES = ["Completed", "Cancelled"];
 
+const TABLES = ["T1", "T2", "T3", "T4", "T5"];
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
+
+  const [authorized, setAuthorized] = useState(false);
   const [activeTab, setActiveTab] = useState("orders");
+
   const [orders, setOrders] = useState([]);
   const [menu, setMenu] = useState([]);
+  const [staff, setStaff] = useState([]);
+  const [tableSessions, setTableSessions] = useState([]);
+
   const [isMenuModalOpen, setIsMenuModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
-  const [menuForm, setMenuForm] = useState({ name: "", description: "", price: "", category: "", image: "", available: true });
+
+  const [menuForm, setMenuForm] = useState({
+    name: "",
+    description: "",
+    price: "",
+    category: "",
+    image: "",
+    available: true,
+  });
+
+  const [imageUploading, setImageUploading] = useState(false);
+  const imageInputRef = useRef(null);
 
   // Filters
   const [filterTable, setFilterTable] = useState("");
@@ -38,56 +69,118 @@ export default function AdminDashboard() {
   const [filterTo, setFilterTo] = useState("");
 
   // Settings
-  const [settings, setSettings] = useState({ taxPercent: 5, restaurantName: "Smart Café", logoURL: "", contact: "", address: "", phone: "" });
+  const [settings, setSettings] = useState({
+    taxPercent: 5,
+    restaurantName: "Smart Café",
+    logoURL: "",
+    contact: "",
+    address: "",
+    phone: "",
+  });
+
   const [savingSettings, setSavingSettings] = useState(false);
   const [isEditingSettings, setIsEditingSettings] = useState(false);
 
   // Staff
-  const [staff, setStaff] = useState([]);
-  const [staffForm, setStaffForm] = useState({ email: "", password: "", role: "staff", name: "" });
+  const [staffForm, setStaffForm] = useState({
+    email: "",
+    password: "",
+    role: "staff",
+    name: "",
+  });
 
   // Reports
-  const [reportRange, setReportRange] = useState({ from: "", to: "" });
+  const [reportRange, setReportRange] = useState({
+    from: "",
+    to: "",
+  });
 
   // Notifications
-  const [lastOrderIds, setLastOrderIds] = useState(new Set());
   const [notification, setNotification] = useState("");
-  
+  const lastOrderIdsRef = useRef(null);
+  const notificationTimerRef = useRef(null);
+  const editingSettingsRef = useRef(false);
+
   // Bulk delete
   const [selectedOrders, setSelectedOrders] = useState(new Set());
 
-  // Collections
+  // Session closing
+  const [closingSessionId, setClosingSessionId] = useState(null);
+
+  // Firestore collections
   const ordersCol = useMemo(() => collection(db, "orders"), []);
   const menuCol = useMemo(() => collection(db, "menu"), []);
   const settingsDocRef = useMemo(() => doc(db, "settings", "app"), []);
   const staffCol = useMemo(() => collection(db, "staff"), []);
+  const sessionsCol = useMemo(
+    () => collection(db, "tableSessions"),
+    []
+  );
 
-  // Initialize settings document if it doesn't exist
   useEffect(() => {
-    // Auth/role guard
-    const unsubAuth = auth.onAuthStateChanged(async (user) => {
+    editingSettingsRef.current = isEditingSettings;
+  }, [isEditingSettings]);
+
+  // --------------------------------------------------
+  // AUTHENTICATION AND ADMIN AUTHORIZATION
+  // --------------------------------------------------
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) {
-        navigate("/AdminLogin");
+        if (!cancelled) {
+          setAuthorized(false);
+          navigate("/AdminLogin", { replace: true });
+        }
         return;
       }
+
       try {
         const staffSnap = await getDoc(doc(db, "staff", user.uid));
-        const data = staffSnap.data() || {};
+
+        if (cancelled) return;
+
+        const data = staffSnap.exists() ? staffSnap.data() : {};
         const role = String(data.role || "").toLowerCase();
         const isAdmin = role === "admin" || data.isAdmin === true;
+
         if (!isAdmin) {
-          navigate("/");
+          setAuthorized(false);
+          navigate("/", { replace: true });
+          return;
         }
-      } catch (_) {
-        navigate("/");
+
+        setAuthorized(true);
+      } catch (error) {
+        console.error("Admin authorization failed:", error);
+
+        if (!cancelled) {
+          setAuthorized(false);
+          navigate("/", { replace: true });
+        }
       }
     });
 
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [navigate]);
+
+  // --------------------------------------------------
+  // INITIALIZE SETTINGS
+  // --------------------------------------------------
+
+  useEffect(() => {
+    if (!authorized) return;
+
     const initializeSettings = async () => {
       try {
-        const settingsDoc = await getDoc(settingsDocRef);
-        if (!settingsDoc.exists()) {
-          // Create default settings document
+        const settingsSnap = await getDoc(settingsDocRef);
+
+        if (!settingsSnap.exists()) {
           await setDoc(settingsDocRef, {
             taxPercent: 5,
             restaurantName: "Smart Café",
@@ -97,82 +190,175 @@ export default function AdminDashboard() {
             phone: "",
             updatedAt: serverTimestamp(),
           });
-          console.log("Created default settings document");
         }
       } catch (error) {
-        console.error("Error initializing settings:", error);
+        console.error("Settings initialization failed:", error);
       }
     };
-    
-    initializeSettings();
-    return () => {
-      unsubAuth && unsubAuth();
-    };
-  }, [settingsDocRef, navigate]);
 
-  // Realtime listeners
+    initializeSettings();
+  }, [authorized, settingsDocRef]);
+
+  // --------------------------------------------------
+  // REALTIME LISTENERS
+  // --------------------------------------------------
+
   useEffect(() => {
-    const unsubOrders = onSnapshot(ordersCol, (snap) => {
-      const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      // Simple new order notification
-      const incomingIds = new Set(data.map((o) => o.id));
-      if (lastOrderIds.size > 0) {
-        for (const ord of data) {
-          if (!lastOrderIds.has(ord.id)) {
-            setNotification(`New order${ord.tableNumber ? ` at table ${ord.tableNumber}` : ""}`);
-            setTimeout(() => setNotification(""), 3000);
-            break;
+    if (!authorized) return;
+
+    const unsubOrders = onSnapshot(
+      ordersCol,
+      (snap) => {
+        const data = snap.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+
+        const incomingIds = new Set(data.map((order) => order.id));
+
+        if (lastOrderIdsRef.current !== null) {
+          const newOrder = data.find(
+            (order) => !lastOrderIdsRef.current.has(order.id)
+          );
+
+          if (newOrder) {
+            setNotification(
+              `New order${newOrder.tableNumber
+                ? ` at table ${newOrder.tableNumber}`
+                : ""
+              }`
+            );
+
+            if (notificationTimerRef.current) {
+              clearTimeout(notificationTimerRef.current);
+            }
+
+            notificationTimerRef.current = setTimeout(() => {
+              setNotification("");
+            }, 3000);
           }
         }
+
+        lastOrderIdsRef.current = incomingIds;
+
+        const toMs = (order) => {
+          const date =
+            order.updatedAt?.toDate?.() ||
+            order.timestamp?.toDate?.() ||
+            order.createdAt?.toDate?.() ||
+            null;
+
+          return date ? date.getTime() : 0;
+        };
+
+        const nonCompleted = data.filter(
+          (order) =>
+            String(order.status || "").toLowerCase() !== "completed"
+        );
+
+        const completed = data.filter(
+          (order) =>
+            String(order.status || "").toLowerCase() === "completed"
+        );
+
+        nonCompleted.sort((a, b) => toMs(b) - toMs(a));
+        completed.sort((a, b) => toMs(b) - toMs(a));
+
+        setOrders([...nonCompleted, ...completed]);
+      },
+      (error) => {
+        console.error("Orders listener error:", error);
+        alert("Error loading orders: " + error.message);
       }
-      setLastOrderIds(incomingIds);
-      // Sort: non-completed first (newest first), then completed (newest first)
-      const toMs = (o) => {
-        const d = (o.updatedAt?.toDate?.() || o.timestamp?.toDate?.() || o.createdAt?.toDate?.() || null);
-        return d ? d.getTime() : 0;
-      };
-      const nonCompleted = data.filter((o) => String(o.status || "").toLowerCase() !== "completed");
-      const completed = data.filter((o) => String(o.status || "").toLowerCase() === "completed");
-      nonCompleted.sort((a, b) => toMs(b) - toMs(a));
-      completed.sort((a, b) => toMs(b) - toMs(a));
-      setOrders([...nonCompleted, ...completed]);
-    }, (error) => {
-      console.error("Orders listener error:", error);
-      alert("Error loading orders: " + error.message);
-    });
-    
-    const unsubMenu = onSnapshot(menuCol, (snap) => {
-      setMenu(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    });
-    
-    const unsubSettings = onSnapshot(settingsDocRef, (snap) => {
-      if (snap.exists()) {
-        if (isEditingSettings) return; // don't override local edits while typing
-        const s = snap.data();
+    );
+
+    const unsubMenu = onSnapshot(
+      menuCol,
+      (snap) => {
+        setMenu(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }))
+        );
+      },
+      (error) => console.error("Menu listener error:", error)
+    );
+
+    const unsubSettings = onSnapshot(
+      settingsDocRef,
+      (snap) => {
+        if (!snap.exists() || editingSettingsRef.current) return;
+
+        const data = snap.data();
+
         setSettings({
-          taxPercent: typeof s.taxPercent === "number" ? s.taxPercent : 5,
-          restaurantName: s.restaurantName || "Smart Café",
-          logoURL: s.logoURL || "",
-          contact: s.contact || "",
-          address: s.address || "",
-          phone: s.phone || "",
+          taxPercent:
+            typeof data.taxPercent === "number" ? data.taxPercent : 5,
+          restaurantName: data.restaurantName || "Smart Café",
+          logoURL: data.logoURL || "",
+          contact: data.contact || "",
+          address: data.address || "",
+          phone: data.phone || "",
         });
+      },
+      (error) => console.error("Settings listener error:", error)
+    );
+
+    const unsubStaff = onSnapshot(
+      staffCol,
+      (snap) => {
+        setStaff(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }))
+        );
+      },
+      (error) => console.error("Staff listener error:", error)
+    );
+
+    // Realtime active table sessions
+    const unsubSessions = onSnapshot(
+      sessionsCol,
+      (snap) => {
+        setTableSessions(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }))
+        );
+      },
+      (error) => {
+        console.error("Table sessions listener error:", error);
+        alert("Error loading table sessions: " + error.message);
       }
-    });
-    
-    const unsubStaff = onSnapshot(staffCol, (snap) => {
-      setStaff(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    });
-    
+    );
+
     return () => {
       unsubOrders();
       unsubMenu();
       unsubSettings();
       unsubStaff();
-    };
-  }, [ordersCol, menuCol, settingsDocRef, staffCol, lastOrderIds, isEditingSettings]);
+      unsubSessions();
 
-  // Order status update
+      if (notificationTimerRef.current) {
+        clearTimeout(notificationTimerRef.current);
+      }
+    };
+  }, [
+    authorized,
+    ordersCol,
+    menuCol,
+    settingsDocRef,
+    staffCol,
+    sessionsCol,
+  ]);
+
+  // --------------------------------------------------
+  // ACTIVITY LOGS
+  // --------------------------------------------------
+
   const logActivity = async (action, details) => {
     try {
       await addDoc(collection(db, "activityLogs"), {
@@ -181,47 +367,266 @@ export default function AdminDashboard() {
         userId: auth.currentUser?.uid || null,
         timestamp: serverTimestamp(),
       });
-    } catch (e) {
-      console.warn("Activity log failed", e);
+    } catch (error) {
+      console.warn("Activity log failed:", error);
     }
+  };
+
+  // --------------------------------------------------
+  // ORDER DATE
+  // --------------------------------------------------
+
+  const getOrderDate = (order) => {
+    return (
+      order.timestamp?.toDate?.() ||
+      order.createdAt?.toDate?.() ||
+      order.updatedAt?.toDate?.() ||
+      null
+    );
+  };
+
+  // --------------------------------------------------
+  // TABLE SESSION HELPERS
+  // --------------------------------------------------
+
+  const getOrdersForSession = (tableNumber, sessionId) => {
+    return orders.filter(
+      (order) =>
+        order.tableNumber === tableNumber &&
+        order.sessionId === sessionId
+    );
+  };
+
+  const getSessionOrderState = (session) => {
+    const sessionOrders = getOrdersForSession(
+      session.tableNumber || session.id,
+      session.sessionId
+    );
+
+    const allFinalized = sessionOrders.every((order) =>
+      FINAL_STATUSES.includes(order.status)
+    );
+
+    return {
+      orders: sessionOrders,
+      orderCount: sessionOrders.length,
+      allFinalized,
+      canClose: allFinalized,
+    };
+  };
+
+  const activeTableSessions = useMemo(() => {
+    return tableSessions
+      .filter((session) => session.active === true)
+      .sort((a, b) =>
+        String(a.tableNumber || a.id).localeCompare(
+          String(b.tableNumber || b.id)
+        )
+      );
+  }, [tableSessions]);
+
+  // --------------------------------------------------
+  // CLOSE TABLE SESSION
+  // --------------------------------------------------
+
+  const handleCloseTableSession = async (session) => {
+    const tableNumber = session.tableNumber || session.id;
+    const sessionId = session.sessionId;
+
+    if (!sessionId) {
+      alert("This table session has no valid session ID.");
+      return;
+    }
+
+    const sessionOrders = getOrdersForSession(tableNumber, sessionId);
+
+    const unfinishedOrders = sessionOrders.filter(
+      (order) => !FINAL_STATUSES.includes(order.status)
+    );
+
+    if (unfinishedOrders.length > 0) {
+      alert(
+        `Cannot close ${tableNumber}. There are ${unfinishedOrders.length} unfinished order(s) in this session. Complete or cancel them first.`
+      );
+      return;
+    }
+
+    if (
+      !confirm(
+        `Close the active session for ${tableNumber}?\n\nOrders in this session: ${sessionOrders.length}\n\nThe next customer order will start a new session.`
+      )
+    ) {
+      return;
+    }
+
+    setClosingSessionId(sessionId);
+
+    try {
+      const sessionRef = doc(db, "tableSessions", tableNumber);
+
+      await runTransaction(db, async (transaction) => {
+        const currentSessionSnap = await transaction.get(sessionRef);
+
+        if (!currentSessionSnap.exists()) {
+          throw new Error("Table session no longer exists.");
+        }
+
+        const currentSession = currentSessionSnap.data();
+
+        if (currentSession.active !== true) {
+          throw new Error("This table session is already closed.");
+        }
+
+        if (currentSession.sessionId !== sessionId) {
+          throw new Error(
+            "The table now has a different session. Refresh and try again."
+          );
+        }
+
+        transaction.update(sessionRef, {
+          active: false,
+          closedAt: serverTimestamp(),
+        });
+      });
+
+      await logActivity("table_session_closed", {
+        tableNumber,
+        sessionId,
+        orderCount: sessionOrders.length,
+      });
+
+      alert(
+        `Session for ${tableNumber} closed successfully. The next customer order will create a new session.`
+      );
+    } catch (error) {
+      console.error("Failed to close table session:", error);
+      alert(error.message || "Could not close table session.");
+    } finally {
+      setClosingSessionId(null);
+    }
+  };
+
+  // --------------------------------------------------
+  // UPDATE ORDER AND CUSTOMER PUBLIC STATUS
+  // Uses orderStatus, not orderTracking.
+  // --------------------------------------------------
+
+  const updateOrderAndPublicStatus = async (orderId, newStatus) => {
+    const orderRef = doc(db, "orders", orderId);
+    const orderSnap = await getDoc(orderRef);
+
+    if (!orderSnap.exists()) {
+      throw new Error("Order not found.");
+    }
+
+    const orderData = orderSnap.data();
+    const trackingToken = orderData.trackingToken;
+    const batch = writeBatch(db);
+
+    batch.update(orderRef, {
+      status: newStatus,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (trackingToken) {
+      const statusRef = doc(db, "orderStatus", trackingToken);
+      const statusSnap = await getDoc(statusRef);
+
+      if (statusSnap.exists()) {
+        batch.update(statusRef, {
+          status: newStatus,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        console.warn(
+          `Public status document missing for order ${orderId}.`
+        );
+      }
+    }
+
+    await batch.commit();
   };
 
   const handleStatusChange = async (orderId, newStatus) => {
     try {
-      await updateDoc(doc(db, "orders", orderId), { status: newStatus });
-      await logActivity("order_status_update", { orderId, status: newStatus });
-    } catch (e) {
-      console.error("Failed to update order status", e);
-      alert("Could not update status. Try again.");
+      await updateOrderAndPublicStatus(orderId, newStatus);
+
+      await logActivity("order_status_update", {
+        orderId,
+        status: newStatus,
+      });
+    } catch (error) {
+      console.error("Failed to update order status:", error);
+      alert(error.message || "Could not update order status. Try again.");
     }
   };
 
   const handleCancelOrder = async (orderId) => {
     if (!confirm("Cancel this order?")) return;
+
     try {
-      await updateDoc(doc(db, "orders", orderId), { status: "Cancelled" });
+      await updateOrderAndPublicStatus(orderId, "Cancelled");
+
       await logActivity("order_cancel", { orderId });
-    } catch (e) {
-      console.error("Failed to cancel order", e);
-      alert("Could not cancel order.");
+    } catch (error) {
+      console.error("Failed to cancel order:", error);
+      alert(error.message || "Could not cancel order.");
     }
   };
 
+  // --------------------------------------------------
+  // DELETE ORDER AND ITS PUBLIC STATUS DOCUMENT
+  // --------------------------------------------------
+
+  const deleteOrderAndPublicStatus = async (orderId) => {
+    const orderRef = doc(db, "orders", orderId);
+    const orderSnap = await getDoc(orderRef);
+
+    if (!orderSnap.exists()) return;
+
+    const orderData = orderSnap.data();
+    const batch = writeBatch(db);
+
+    if (orderData.trackingToken) {
+      const statusRef = doc(
+        db,
+        "orderStatus",
+        orderData.trackingToken
+      );
+
+      const statusSnap = await getDoc(statusRef);
+
+      if (statusSnap.exists()) {
+        batch.delete(statusRef);
+      }
+    }
+
+    batch.delete(orderRef);
+    await batch.commit();
+  };
+
   const handleDeleteOrder = async (orderId) => {
-    if (!confirm("Delete this order permanently? This action cannot be undone.")) return;
+    if (
+      !confirm(
+        "Delete this order permanently? This action cannot be undone."
+      )
+    ) {
+      return;
+    }
+
     try {
-      await deleteDoc(doc(db, "orders", orderId));
+      await deleteOrderAndPublicStatus(orderId);
       await logActivity("order_delete", { orderId });
-    } catch (e) {
-      console.error("Failed to delete order", e);
-      alert("Could not delete order.");
+    } catch (error) {
+      console.error("Failed to delete order:", error);
+      alert(error.message || "Could not delete order.");
     }
   };
 
   const handleBulkDelete = async () => {
-    const deletableOrders = Array.from(selectedOrders).filter(id => {
-      const order = orders.find(o => o.id === id);
-      return order && (order.status === "Cancelled" || order.status === "Completed");
+    const deletableOrders = Array.from(selectedOrders).filter((id) => {
+      const order = orders.find((item) => item.id === id);
+      return order && FINAL_STATUSES.includes(order.status);
     });
 
     if (deletableOrders.length === 0) {
@@ -229,774 +634,2096 @@ export default function AdminDashboard() {
       return;
     }
 
-    if (!confirm(`Delete ${deletableOrders.length} cancelled/completed orders permanently? This action cannot be undone.`)) return;
+    if (
+      !confirm(
+        `Delete ${deletableOrders.length} cancelled/completed orders permanently? This action cannot be undone.`
+      )
+    ) {
+      return;
+    }
 
     try {
       for (const orderId of deletableOrders) {
-        await deleteDoc(doc(db, "orders", orderId));
-        await logActivity("order_bulk_delete", { orderId });
+        await deleteOrderAndPublicStatus(orderId);
+
+        await logActivity("order_bulk_delete", {
+          orderId,
+        });
       }
+
       setSelectedOrders(new Set());
       alert(`Successfully deleted ${deletableOrders.length} orders.`);
-    } catch (e) {
-      console.error("Failed to bulk delete orders", e);
-      alert("Could not delete some orders.");
+    } catch (error) {
+      console.error("Failed to bulk delete orders:", error);
+      alert(error.message || "Could not delete some orders.");
     }
   };
 
   const toggleOrderSelection = (orderId) => {
-    const newSelected = new Set(selectedOrders);
-    if (newSelected.has(orderId)) {
-      newSelected.delete(orderId);
-    } else {
-      newSelected.add(orderId);
-    }
-    setSelectedOrders(newSelected);
+    setSelectedOrders((previous) => {
+      const updated = new Set(previous);
+
+      if (updated.has(orderId)) {
+        updated.delete(orderId);
+      } else {
+        updated.add(orderId);
+      }
+
+      return updated;
+    });
   };
 
   const selectAllDeletable = () => {
     const deletableIds = orders
-      .filter(o => o.status === "Cancelled" || o.status === "Completed")
-      .map(o => o.id);
+      .filter((order) => FINAL_STATUSES.includes(order.status))
+      .map((order) => order.id);
+
     setSelectedOrders(new Set(deletableIds));
   };
 
-  // Menu CRUD
+  // --------------------------------------------------
+  // MENU CRUD
+  // --------------------------------------------------
+
   const openAddModal = () => {
     setEditingItem(null);
-    setMenuForm({ name: "", description: "", price: "", category: "", image: "", available: true });
+
+    setMenuForm({
+      name: "",
+      description: "",
+      price: "",
+      category: "",
+      image: "",
+      available: true,
+    });
+
     setIsMenuModalOpen(true);
   };
 
   const openEditModal = (item) => {
     setEditingItem(item);
+
     setMenuForm({
       name: item.name || "",
       description: item.description || "",
       price: String(item.price ?? ""),
       category: item.category || "",
       image: item.image || "",
-      available: typeof item.available === "boolean" ? item.available : true,
+      available:
+        typeof item.available === "boolean" ? item.available : true,
     });
+
     setIsMenuModalOpen(true);
   };
 
   const closeModal = () => setIsMenuModalOpen(false);
 
-  const handleMenuSubmit = async (e) => {
-    e.preventDefault();
+  const handleMenuSubmit = async (event) => {
+    event.preventDefault();
+
+    const price = Number(menuForm.price);
+
+    if (
+      !menuForm.name.trim() ||
+      !Number.isFinite(price) ||
+      price < 0
+    ) {
+      alert("Please provide a valid name and price.");
+      return;
+    }
+
     const payload = {
       name: menuForm.name.trim(),
       description: menuForm.description.trim(),
-      price: Number(menuForm.price),
+      price,
       category: menuForm.category.trim(),
       image: menuForm.image.trim(),
       available: Boolean(menuForm.available),
       updatedAt: serverTimestamp(),
     };
 
-    if (!payload.name || isNaN(payload.price)) {
-      alert("Please provide a valid name and price");
-      return;
-    }
-
     try {
       if (editingItem) {
         await updateDoc(doc(db, "menu", editingItem.id), payload);
-        await logActivity("menu_update", { id: editingItem.id, name: payload.name });
+
+        await logActivity("menu_update", {
+          id: editingItem.id,
+          name: payload.name,
+        });
       } else {
-        const added = await addDoc(menuCol, { ...payload, createdAt: serverTimestamp() });
-        await logActivity("menu_add", { id: added.id, name: payload.name });
+        const added = await addDoc(menuCol, {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+
+        await logActivity("menu_add", {
+          id: added.id,
+          name: payload.name,
+        });
       }
+
       closeModal();
-    } catch (e) {
-      console.error("Failed to save menu item", e);
-      alert("Could not save item. Try again.");
+    } catch (error) {
+      console.error("Failed to save menu item:", error);
+      alert(error.message || "Could not save item. Try again.");
     }
   };
 
   const handleDeleteItem = async (id) => {
     if (!confirm("Delete this item?")) return;
+
     try {
       await deleteDoc(doc(db, "menu", id));
       await logActivity("menu_delete", { id });
-    } catch (e) {
-      console.error("Failed to delete menu item", e);
+    } catch (error) {
+      console.error("Failed to delete menu item:", error);
       alert("Could not delete item. Try again.");
     }
   };
 
-  // Image upload helper (optional)
+  // --------------------------------------------------
+  // IMAGE UPLOAD
+  // --------------------------------------------------
+
   const handleImageUpload = async (file) => {
     if (!file) return "";
+
     try {
       const storage = getStorage(app);
-      const fileRef = ref(storage, `menu/${Date.now()}_${file.name}`);
-      await uploadBytes(fileRef, file);
-      return await getDownloadURL(fileRef);
-    } catch (e) {
-      console.error("Image upload failed", e);
-      alert("Image upload failed");
+
+      const safeFileName = file.name.replace(
+        /[^a-zA-Z0-9._-]/g,
+        "_"
+      );
+
+      const fileRef = ref(
+        storage,
+        `menu/${Date.now()}_${safeFileName}`
+      );
+
+      const uploadTask = uploadBytesResumable(fileRef, file, {
+        contentType: file.type,
+      });
+
+      const downloadURL = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          uploadTask.cancel();
+          reject(
+            new Error(
+              "Upload timed out. Check your connection and Firebase Storage."
+            )
+          );
+        }, 60000);
+
+        uploadTask.on(
+          "state_changed",
+          (snapshot) => {
+            const progress = Math.round(
+              (snapshot.bytesTransferred / snapshot.totalBytes) * 100
+            );
+
+            console.log(`Image upload: ${progress}%`);
+          },
+          (error) => {
+            clearTimeout(timeout);
+            reject(error);
+          },
+          async () => {
+            clearTimeout(timeout);
+
+            try {
+              const url = await getDownloadURL(
+                uploadTask.snapshot.ref
+              );
+
+              resolve(url);
+            } catch (error) {
+              reject(error);
+            }
+          }
+        );
+      });
+
+      return downloadURL;
+    } catch (error) {
+      console.error("Firebase image upload error:", error);
+      alert(`Image upload failed: ${error.code || error.message}`);
       return "";
     }
   };
 
-  // Save settings
-  const saveSettings = async (e) => {
-    e.preventDefault();
+  // --------------------------------------------------
+  // SETTINGS
+  // --------------------------------------------------
+
+  const saveSettings = async (event) => {
+    event.preventDefault();
     setSavingSettings(true);
+
     try {
-      // Validate inputs
-      if (!settings.restaurantName.trim()) {
-        alert("Restaurant name cannot be empty");
-        setSavingSettings(false);
+      const restaurantName = settings.restaurantName.trim();
+
+      if (!restaurantName) {
+        alert("Restaurant name cannot be empty.");
         return;
       }
-      
-      const taxValue = settings.taxPercent === "" ? 0 : Number(settings.taxPercent);
-      if (isNaN(taxValue) || taxValue < 0) {
-        alert("Please enter a valid tax percentage");
-        setSavingSettings(false);
+
+      const taxValue =
+        settings.taxPercent === "" ? 0 : Number(settings.taxPercent);
+
+      if (
+        !Number.isFinite(taxValue) ||
+        taxValue < 0 ||
+        taxValue > 100
+      ) {
+        alert("Enter a valid tax percentage between 0 and 100.");
         return;
       }
-      
-      // Save to Firestore with merge option to update only specified fields
-      await setDoc(settingsDocRef, {
-        taxPercent: taxValue,
-        restaurantName: settings.restaurantName.trim(),
-        logoURL: settings.logoURL || "",
-        contact: settings.contact || "",
-        address: settings.address || "",
-        phone: settings.phone || "",
-        updatedAt: serverTimestamp(),
-      }, { merge: true });
-      
+
+      await setDoc(
+        settingsDocRef,
+        {
+          taxPercent: taxValue,
+          restaurantName,
+          logoURL: settings.logoURL || "",
+          contact: settings.contact || "",
+          address: settings.address || "",
+          phone: settings.phone || "",
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
       await logActivity("settings_update", {});
-      alert("Settings saved successfully!");
+
       setIsEditingSettings(false);
-    } catch (e) {
-      console.error("Failed to save settings", e);
-      alert((e && e.message) ? ("Could not save settings: " + e.message) : "Could not save settings");
+      editingSettingsRef.current = false;
+
+      alert("Settings saved successfully!");
+    } catch (error) {
+      console.error("Failed to save settings:", error);
+      alert(error.message || "Could not save settings.");
     } finally {
       setSavingSettings(false);
     }
   };
 
-  // Staff
-  const addStaff = async (e) => {
-    e.preventDefault();
-    const { email, password, role, name } = staffForm;
-    if (!email || !password || !name) return alert("Email, password, and name required");
+  // --------------------------------------------------
+  // STAFF MANAGEMENT
+  // --------------------------------------------------
+
+  const addStaff = async (event) => {
+    event.preventDefault();
+
+    const email = staffForm.email.trim();
+    const password = staffForm.password;
+    const role = staffForm.role || "staff";
+    const name = staffForm.name.trim();
+
+    if (!email || !password || !name) {
+      alert("Email, password, and name are required.");
+      return;
+    }
+
+    if (password.length < 6) {
+      alert("Password must contain at least 6 characters.");
+      return;
+    }
+
+    let secondaryApp = null;
+
     try {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      
-      // Create staff document only
-      await setDoc(doc(db, "staff", cred.user.uid), {
+      const secondaryAppName = `staffCreator-${Date.now()}`;
+
+      secondaryApp = initializeApp(app.options, secondaryAppName);
+
+      const secondaryAuth = getAuth(secondaryApp);
+
+      const credential = await createUserWithEmailAndPassword(
+        secondaryAuth,
         email,
-        name: name.trim(),
-        role: role || "staff",
+        password
+      );
+
+      const staffUid = credential.user.uid;
+
+      await setDoc(doc(db, "staff", staffUid), {
+        email,
+        name,
+        role,
+        isAdmin: role === "admin",
         createdAt: serverTimestamp(),
       });
-      
-      setStaffForm({ email: "", password: "", role: "staff", name: "" });
-      await logActivity("staff_add", { userId: cred.user.uid, role, name });
-    } catch (e) {
-      console.error("Failed to add staff", e);
-      alert(e.message || "Could not add staff");
+
+      await signOut(secondaryAuth);
+
+      setStaffForm({
+        email: "",
+        password: "",
+        role: "staff",
+        name: "",
+      });
+
+      await logActivity("staff_add", {
+        userId: staffUid,
+        role,
+        name,
+      });
+
+      alert("Staff account created successfully.");
+    } catch (error) {
+      console.error("Failed to add staff:", error);
+
+      alert(
+        error.code === "auth/email-already-in-use"
+          ? "This email is already registered."
+          : error.message || "Could not add staff."
+      );
+    } finally {
+      if (secondaryApp) {
+        try {
+          await deleteApp(secondaryApp);
+        } catch (error) {
+          console.warn(
+            "Could not clean up secondary Firebase app:",
+            error
+          );
+        }
+      }
     }
   };
 
   const deleteStaff = async (staffId, staffEmail) => {
-    if (!confirm(`Delete staff member ${staffEmail}? This will also remove their authentication access.`)) return;
-    
+    if (staffId === auth.currentUser?.uid) {
+      alert("You cannot delete your own admin account here.");
+      return;
+    }
+
+    if (
+      !confirm(
+        `Remove ${staffEmail} from the staff list? Their Firestore staff access will be removed.`
+      )
+    ) {
+      return;
+    }
+
     try {
-      // Delete from staff collection only
       await deleteDoc(doc(db, "staff", staffId));
-      
-      await logActivity("staff_delete", { userId: staffId, email: staffEmail });
-    } catch (e) {
-      console.error("Failed to delete staff", e);
-      alert("Could not delete staff member");
+
+      await logActivity("staff_delete", {
+        userId: staffId,
+        email: staffEmail,
+      });
+
+      alert(
+        "Staff profile removed. The Firebase Authentication account still exists and must be deleted separately using a trusted backend or Firebase Console."
+      );
+    } catch (error) {
+      console.error("Failed to delete staff:", error);
+      alert(error.message || "Could not delete staff member.");
     }
   };
 
-  // Reports helpers
-  const filteredOrders = useReactMemo(() => {
-    const fromTs = filterFrom ? new Date(filterFrom).getTime() : null;
-    const toTs = filterTo ? new Date(filterTo).getTime() : null;
-    return orders.filter((o) => {
-      if (filterTable && String(o.tableNumber || "").toLowerCase().indexOf(filterTable.toLowerCase()) === -1) return false;
-      if (filterStatus && String(o.status || "").toLowerCase() !== filterStatus.toLowerCase()) return false;
-      const t = o.timestamp?.toDate ? o.timestamp.toDate().getTime() : 0;
-      if (fromTs && t < fromTs) return false;
-      if (toTs && t > toTs) return false;
+  // --------------------------------------------------
+  // ORDER FILTERS
+  // --------------------------------------------------
+
+  const filteredOrders = useMemo(() => {
+    const fromTs = filterFrom
+      ? new Date(`${filterFrom}T00:00:00`).getTime()
+      : null;
+
+    const toTs = filterTo
+      ? new Date(`${filterTo}T23:59:59.999`).getTime()
+      : null;
+
+    return orders.filter((order) => {
+      if (
+        filterTable &&
+        !String(order.tableNumber || "")
+          .toLowerCase()
+          .includes(filterTable.toLowerCase())
+      ) {
+        return false;
+      }
+
+      if (
+        filterStatus &&
+        String(order.status || "").toLowerCase() !==
+        filterStatus.toLowerCase()
+      ) {
+        return false;
+      }
+
+      const date = getOrderDate(order);
+      const timestamp = date ? date.getTime() : 0;
+
+      if (fromTs !== null && timestamp < fromTs) return false;
+      if (toTs !== null && timestamp > toTs) return false;
+
       return true;
     });
   }, [orders, filterTable, filterStatus, filterFrom, filterTo]);
 
+  // --------------------------------------------------
+  // BILL CALCULATION
+  // --------------------------------------------------
+
   const computeBill = (order) => {
     const items = Array.isArray(order.items) ? order.items : [];
-    const subtotal = items.reduce((sum, it) => {
-      const price = Number(it.price || 0);
-      const qty = Number(it.quantity || 1);
-      return sum + price * qty;
+
+    const calculatedSubtotal = items.reduce((sum, item) => {
+      const price = Number(item?.price || 0);
+      const quantity = Number(item?.quantity || 1);
+
+      return sum + price * quantity;
     }, 0);
-    const taxRate = Number(settings.taxPercent || 5) / 100;
-    const tax = subtotal * taxRate;
-    const total = subtotal + tax;
-    return { subtotal, tax, total };
+
+    const subtotal = Number.isFinite(Number(order.subtotal))
+      ? Number(order.subtotal)
+      : calculatedSubtotal;
+
+    const taxPercent =
+      order.taxPercent !== undefined && order.taxPercent !== null
+        ? Number(order.taxPercent)
+        : Number(settings.taxPercent || 0);
+
+    const tax = Number.isFinite(Number(order.tax))
+      ? Number(order.tax)
+      : subtotal * (taxPercent / 100);
+
+    const total = Number.isFinite(Number(order.total))
+      ? Number(order.total)
+      : subtotal + tax;
+
+    return {
+      subtotal,
+      tax,
+      total,
+      taxPercent,
+    };
+  };
+
+  // --------------------------------------------------
+  // COMBINED BILL BY TABLE SESSION
+  // --------------------------------------------------
+
+  const getSessionKey = (order) => {
+    if (!order.sessionId) {
+      return `legacy-${order.id}`;
+    }
+
+    return `session-${order.tableNumber || "unknown"}-${order.sessionId}`;
+  };
+
+  const getSessionOrders = (order) => {
+    const sessionKey = getSessionKey(order);
+
+    return orders
+      .filter((item) => getSessionKey(item) === sessionKey)
+      .sort((a, b) => {
+        const dateA = getOrderDate(a)?.getTime() || 0;
+        const dateB = getOrderDate(b)?.getTime() || 0;
+
+        return dateA - dateB;
+      });
+  };
+
+  const isSessionBillRepresentative = (order) => {
+    const sessionOrders = getSessionOrders(order);
+
+    return (
+      sessionOrders.length > 0 &&
+      sessionOrders[0].id === order.id
+    );
+  };
+
+  const getSessionBill = (order) => {
+    const sessionOrders = getSessionOrders(order);
+
+    if (sessionOrders.length === 0) return null;
+
+    const allFinalized = sessionOrders.every((item) =>
+      FINAL_STATUSES.includes(item.status)
+    );
+
+    if (!allFinalized) return null;
+
+    const billableOrders = sessionOrders.filter(
+      (item) => item.status === "Completed"
+    );
+
+    if (billableOrders.length === 0) return null;
+
+    let subtotal = 0;
+    let tax = 0;
+    let total = 0;
+
+    const combinedItems = [];
+
+    billableOrders.forEach((item) => {
+      const bill = computeBill(item);
+
+      subtotal += bill.subtotal;
+      tax += bill.tax;
+      total += bill.total;
+
+      if (Array.isArray(item.items)) {
+        item.items.forEach((product) => {
+          combinedItems.push({ ...product });
+        });
+      }
+    });
+
+    const firstOrder = billableOrders[0];
+
+    return {
+      ...firstOrder,
+      id: sessionOrders[0].id,
+      sessionId: order.sessionId || null,
+      tableNumber: order.tableNumber || firstOrder.tableNumber || "",
+      customerName: firstOrder.customerName || "",
+      customerPhone:
+        firstOrder.customerPhone || firstOrder.phone || "",
+      customerEmail:
+        firstOrder.customerEmail || firstOrder.email || "",
+      items: combinedItems,
+      subtotal,
+      tax,
+      total,
+      taxPercent: firstOrder.taxPercent ?? settings.taxPercent,
+      status: "Completed",
+      timestamp:
+        firstOrder.timestamp || firstOrder.createdAt || null,
+      createdAt:
+        firstOrder.createdAt || firstOrder.timestamp || null,
+      orderCount: billableOrders.length,
+      orderIds: billableOrders.map((item) => item.id),
+    };
   };
 
   const generateBillPDF = async (order) => {
     try {
-      await generateOrderBillPDF({ order, settings, title: 'Restaurant Bill' });
+      const combinedBill = getSessionBill(order);
+
+      if (!combinedBill) {
+        alert(
+          "The combined bill is not ready. Complete or cancel all orders in this table session first."
+        );
+        return;
+      }
+
+      await generateOrderBillPDF({
+        order: combinedBill,
+        settings,
+        title: "Combined Restaurant Bill",
+      });
+
+      await logActivity("combined_bill_generated", {
+        tableNumber: combinedBill.tableNumber,
+        sessionId: combinedBill.sessionId,
+        orderIds: combinedBill.orderIds,
+        orderCount: combinedBill.orderCount,
+        total: combinedBill.total,
+      });
     } catch (error) {
-      console.error('Error generating PDF:', error);
-      alert('Error generating PDF bill. Please try again.');
+      console.error("Error generating combined PDF:", error);
+      alert("Error generating PDF bill. Please try again.");
     }
   };
 
+  // --------------------------------------------------
+  // CSV EXPORT
+  // --------------------------------------------------
+
   const exportSalesCSV = () => {
+    const fromTs = reportRange.from
+      ? new Date(`${reportRange.from}T00:00:00`).getTime()
+      : null;
+
+    const toTs = reportRange.to
+      ? new Date(`${reportRange.to}T23:59:59.999`).getTime()
+      : null;
+
+    if (fromTs !== null && toTs !== null && fromTs > toTs) {
+      alert("The start date cannot be after the end date.");
+      return;
+    }
+
+    const reportOrders = orders.filter((order) => {
+      const date = getOrderDate(order);
+      const timestamp = date ? date.getTime() : 0;
+
+      if (fromTs !== null && timestamp < fromTs) return false;
+      if (toTs !== null && timestamp > toTs) return false;
+
+      return true;
+    });
+
     const rows = [
-      ["OrderID", "Table", "Customer", "Subtotal", "Tax", "Total", "Status", "Timestamp"],
+      [
+        "OrderID",
+        "Table",
+        "Customer",
+        "Subtotal",
+        "Tax",
+        "Total",
+        "Status",
+        "Timestamp",
+      ],
     ];
-    filteredOrders.forEach((o) => {
-      const { subtotal, tax, total } = computeBill(o);
+
+    reportOrders.forEach((order) => {
+      const { subtotal, tax, total } = computeBill(order);
+      const date = getOrderDate(order);
+
       rows.push([
-        o.id,
-        o.tableNumber || "",
-        o.customerName || "",
+        order.id,
+        order.tableNumber || "",
+        order.customerName || "",
         subtotal.toFixed(2),
         tax.toFixed(2),
         total.toFixed(2),
-        o.status || "",
-        o.timestamp?.toDate ? o.timestamp.toDate().toISOString() : "",
+        order.status || "",
+        date ? date.toISOString() : "",
       ]);
     });
-    const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+
+    const csv = rows
+      .map((row) =>
+        row
+          .map((value) => `"${String(value).replace(/"/g, '""')}"`)
+          .join(",")
+      )
+      .join("\n");
+
+    const blob = new Blob([csv], {
+      type: "text/csv;charset=utf-8;",
+    });
+
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `sales_${new Date().toISOString().slice(0,10)}.csv`;
-    a.click();
+    const anchor = document.createElement("a");
+
+    anchor.href = url;
+    anchor.download = `sales_${new Date()
+      .toISOString()
+      .slice(0, 10)}.csv`;
+
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+
     URL.revokeObjectURL(url);
   };
 
+  // --------------------------------------------------
+  // DASHBOARD DATA
+  // --------------------------------------------------
+
+  if (!authorized) {
+    return (
+      <div className="cafe-loading">
+        <div className="cafe-loading-cup">☕</div>
+        <p>Preparing your café dashboard...</p>
+      </div>
+    );
+  }
+
+  const today = new Date().toDateString();
+
+  const todayOrders = orders.filter((order) => {
+    const date = getOrderDate(order);
+    return date && date.toDateString() === today;
+  });
+
+  const activeOrders = orders.filter(
+    (order) => !FINAL_STATUSES.includes(order.status)
+  );
+
+  const todayRevenue = todayOrders
+    .filter((order) => order.status !== "Cancelled")
+    .reduce((sum, order) => sum + computeBill(order).total, 0);
+
+  const tabs = [
+    { key: "orders", label: "Orders", icon: "☕" },
+    { key: "menu", label: "Menu", icon: "🍰" },
+    { key: "settings", label: "Settings", icon: "⚙️" },
+    { key: "reports", label: "Reports", icon: "📊" },
+    { key: "staff", label: "Staff", icon: "👥" },
+  ];
+
+  const inputClass =
+    "cafe-input w-full rounded-xl px-4 py-3 outline-none transition";
+
+  const buttonClass =
+    "cafe-button rounded-xl px-4 py-2 font-semibold transition";
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-indigo-900 via-purple-800 to-pink-700 p-4 sm:p-8">
-      <div className="mx-auto max-w-7xl space-y-8">
-        <header className="text-center text-white">
-          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-wide">Admin Dashboard</h1>
-          <p className="text-white/80 mt-2">Manage orders and menu in realtime</p>
-        </header>
-
-        {notification && (
-          <div className="bg-green-500/80 text-white text-center rounded-xl py-2">{notification}</div>
-        )}
-
-        <div className="flex flex-wrap gap-2 justify-center text-white/90">
-          {[
-            { key: "orders", label: "Orders" },
-            { key: "menu", label: "Menu" },
-            { key: "settings", label: "Settings" },
-            { key: "reports", label: "Reports" },
-            { key: "staff", label: "Staff" },
-          ].map((t) => (
-            <button
-              key={t.key}
-              onClick={() => setActiveTab(t.key)}
-              className={`px-4 py-2 rounded-xl border ${activeTab === t.key ? "bg-white/20 border-white/40" : "bg-white/10 border-white/20 hover:bg-white/15"}`}
-            >
-              {t.label}
-            </button>
-          ))}
+    <div className="cafe-dashboard min-h-screen">
+      {/* TOP NAVIGATION */}
+      <header className="cafe-topbar">
+        <div className="cafe-brand">
+          <div className="cafe-brand-icon">☕</div>
+          <div>
+            <h1>{settings.restaurantName || "Smart Café"}</h1>
+            <p>ADMINISTRATION PANEL</p>
+          </div>
         </div>
 
-        {/* Orders */}
-        {activeTab === "orders" && (
-        <section className="bg-white/10 backdrop-blur-lg rounded-2xl border border-white/20 shadow-xl p-4 sm:p-6">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-xl font-bold text-white">Orders</h2>
-            <div className="flex flex-wrap gap-2">
-              <input value={filterTable} onChange={(e) => setFilterTable(e.target.value)} placeholder="Table #" className="rounded-lg bg-white/10 border border-white/30 px-3 py-2 text-white placeholder-white/60" />
-              <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} className="rounded-lg bg-white/10 border border-white/30 px-3 py-2 text-white">
-                <option value="">All Status</option>
-                {['Pending','Preparing','Ready','Served','Completed','Cancelled'].map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-              <input type="date" value={filterFrom} onChange={(e) => setFilterFrom(e.target.value)} className="rounded-lg bg-white/10 border border-white/30 px-3 py-2 text-white" />
-              <input type="date" value={filterTo} onChange={(e) => setFilterTo(e.target.value)} className="rounded-lg bg-white/10 border border-white/30 px-3 py-2 text-white" />
+        <div className="cafe-topbar-right">
+          <div className="cafe-live-indicator">
+            <span />
+            Live dashboard
+          </div>
+          <div className="cafe-admin-avatar">A</div>
+        </div>
+      </header>
+
+      <main className="cafe-main">
+        {/* WELCOME BANNER */}
+        <section className="cafe-hero">
+          <div className="cafe-hero-content">
+            <span className="cafe-eyebrow">YOUR CAFÉ AT A GLANCE</span>
+            <h2>Good business starts with a great brew.</h2>
+            <p>
+              Manage your orders, menu, team and daily performance from
+              one place.
+            </p>
+            <div className="cafe-hero-date">
+              ☀️{" "}
+              {new Date().toLocaleDateString("en-IN", {
+                weekday: "long",
+                day: "numeric",
+                month: "long",
+                year: "numeric",
+              })}
             </div>
           </div>
-          
-          {/* Bulk Delete Controls */}
-          {selectedOrders.size > 0 && (
-            <div className="mb-4 p-3 bg-red-500/20 border border-red-500/40 rounded-lg">
-              <div className="flex items-center justify-between">
-                <span className="text-red-200">
-                  {selectedOrders.size} order(s) selected for deletion
+          <div className="cafe-hero-image" />
+        </section>
+
+        {/* NOTIFICATION */}
+        <AnimatePresence>
+          {notification && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="cafe-notification"
+            >
+              <span>🔔</span>
+              {notification}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* SUMMARY CARDS */}
+        <section className="cafe-stats-grid">
+          <div className="cafe-stat-card">
+            <div className="cafe-stat-icon">🧾</div>
+            <div>
+              <p>Total Orders</p>
+              <h3>{orders.length}</h3>
+              <span>All recorded orders</span>
+            </div>
+          </div>
+
+          <div className="cafe-stat-card">
+            <div className="cafe-stat-icon">🔥</div>
+            <div>
+              <p>Active Orders</p>
+              <h3>{activeOrders.length}</h3>
+              <span>Currently in progress</span>
+            </div>
+          </div>
+
+          <div className="cafe-stat-card">
+            <div className="cafe-stat-icon">💰</div>
+            <div>
+              <p>Today's Revenue</p>
+              <h3>₹{todayRevenue.toFixed(2)}</h3>
+              <span>Excluding cancelled orders</span>
+            </div>
+          </div>
+
+          <div className="cafe-stat-card">
+            <div className="cafe-stat-icon">🍽️</div>
+            <div>
+              <p>Menu Items</p>
+              <h3>{menu.length}</h3>
+              <span>Items in your menu</span>
+            </div>
+          </div>
+        </section>
+
+        {/* NAVIGATION */}
+        <nav className="cafe-tabs">
+          {tabs.map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              className={`cafe-tab ${activeTab === tab.key ? "active" : ""
+                }`}
+            >
+              <span>{tab.icon}</span>
+              {tab.label}
+
+              {tab.key === "orders" && activeOrders.length > 0 && (
+                <span className="cafe-tab-count">
+                  {activeOrders.length}
                 </span>
-                <div className="flex gap-2">
-                  <button
-                    onClick={handleBulkDelete}
-                    className="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-lg text-sm"
+              )}
+            </button>
+          ))}
+        </nav>
+
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={activeTab}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.2 }}
+          >
+            {/* ORDERS */}
+            {activeTab === "orders" && (
+              <section className="cafe-panel">
+                <div className="cafe-section-heading">
+                  <div>
+                    <span className="cafe-eyebrow">
+                      ORDER MANAGEMENT
+                    </span>
+                    <h2>Recent Orders</h2>
+                    <p>
+                      Monitor and update customer orders in real time.
+                    </p>
+                  </div>
+
+                  <span className="cafe-section-count">
+                    {filteredOrders.length} orders
+                  </span>
+                </div>
+
+                {/* ACTIVE TABLE SESSIONS */}
+                <div className="cafe-session-management">
+                  <div className="cafe-section-heading">
+                    <div>
+                      <span className="cafe-eyebrow">
+                        TABLE MANAGEMENT
+                      </span>
+                      <h2>Active Table Sessions</h2>
+                      <p>
+                        Close a table session after all its orders are
+                        completed or cancelled.
+                      </p>
+                    </div>
+
+                    <span className="cafe-section-count">
+                      {activeTableSessions.length} active
+                    </span>
+                  </div>
+
+                  <div className="cafe-session-grid">
+                    {activeTableSessions.map((session) => {
+                      const tableNumber =
+                        session.tableNumber || session.id;
+
+                      const sessionState =
+                        getSessionOrderState(session);
+
+                      const isClosing =
+                        closingSessionId === session.sessionId;
+
+                      return (
+                        <div
+                          key={session.id}
+                          className="cafe-session-card"
+                        >
+                          <div className="cafe-session-card-top">
+                            <div>
+                              <span className="cafe-eyebrow">
+                                TABLE
+                              </span>
+                              <h3>{tableNumber}</h3>
+                            </div>
+
+                            <span className="cafe-session-active">
+                              Active
+                            </span>
+                          </div>
+
+                          <div className="cafe-session-details">
+                            <div>
+                              <span>Orders in session</span>
+                              <strong>
+                                {sessionState.orderCount}
+                              </strong>
+                            </div>
+
+                            <div>
+                              <span>Session ID</span>
+                              <strong
+                                className="cafe-session-id"
+                                title={session.sessionId}
+                              >
+                                {session.sessionId
+                                  ? `${session.sessionId.slice(0, 10)}...`
+                                  : "-"}
+                              </strong>
+                            </div>
+
+                            <div>
+                              <span>Started</span>
+                              <strong>
+                                {session.startedAt?.toDate
+                                  ? session.startedAt
+                                    .toDate()
+                                    .toLocaleString()
+                                  : "Unknown"}
+                              </strong>
+                            </div>
+                          </div>
+
+                          {sessionState.orderCount === 0 ? (
+                            <p className="cafe-session-hint">
+                              No orders have been placed in this
+                              session.
+                            </p>
+                          ) : sessionState.allFinalized ? (
+                            <p className="cafe-session-ready">
+                              All orders are completed or cancelled.
+                            </p>
+                          ) : (
+                            <p className="cafe-session-hint">
+                              {
+                                sessionState.orders.filter(
+                                  (order) =>
+                                    !FINAL_STATUSES.includes(
+                                      order.status
+                                    )
+                                ).length
+                              }{" "}
+                              unfinished order(s). Complete or cancel
+                              them before closing.
+                            </p>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={
+                              !sessionState.canClose || isClosing
+                            }
+                            onClick={() =>
+                              handleCloseTableSession(session)
+                            }
+                            className="cafe-session-close-button"
+                          >
+                            {isClosing
+                              ? "Closing Session..."
+                              : "Close Table Session"}
+                          </button>
+                        </div>
+                      );
+                    })}
+
+                    {activeTableSessions.length === 0 && (
+                      <div className="cafe-empty cafe-session-empty">
+                        <div>🍽️</div>
+                        <strong>No active table sessions</strong>
+                        <p>
+                          Active table sessions will appear here when
+                          customers place orders.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="cafe-filter-grid">
+                  <input
+                    value={filterTable}
+                    onChange={(e) => setFilterTable(e.target.value)}
+                    placeholder="Search table..."
+                    className={inputClass}
+                  />
+
+                  <select
+                    value={filterStatus}
+                    onChange={(e) => setFilterStatus(e.target.value)}
+                    className={inputClass}
                   >
-                    🗑️ Delete Selected
-                  </button>
+                    <option value="">All Statuses</option>
+                    {[
+                      "Pending",
+                      "Preparing",
+                      "Ready",
+                      "Served",
+                      "Completed",
+                      "Cancelled",
+                    ].map((status) => (
+                      <option key={status} value={status}>
+                        {status}
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="date"
+                    value={filterFrom}
+                    onChange={(e) => setFilterFrom(e.target.value)}
+                    className={inputClass}
+                  />
+
+                  <input
+                    type="date"
+                    value={filterTo}
+                    onChange={(e) => setFilterTo(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+
+                {selectedOrders.size > 0 && (
+                  <div className="cafe-bulk-actions">
+                    <span>
+                      {selectedOrders.size} order(s) selected
+                    </span>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={handleBulkDelete}
+                        className="cafe-danger-button"
+                      >
+                        🗑 Delete Selected
+                      </button>
+
+                      <button
+                        onClick={() => setSelectedOrders(new Set())}
+                        className="cafe-secondary-button"
+                      >
+                        Clear Selection
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="cafe-table-toolbar">
                   <button
-                    onClick={() => setSelectedOrders(new Set())}
-                    className="bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded-lg text-sm"
+                    onClick={selectAllDeletable}
+                    className={buttonClass}
                   >
-                    Cancel
+                    Select Completed / Cancelled
                   </button>
                 </div>
-              </div>
-            </div>
-          )}
-          
-          {/* Select All Deletable Button */}
-          <div className="mb-4">
-            <button
-              onClick={selectAllDeletable}
-              className="bg-orange-500/80 hover:bg-orange-500 text-white px-4 py-2 rounded-lg text-sm"
-            >
-              Select All Cancelled/Completed Orders
-            </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm text-white/90">
-              <thead className="text-left text-white/80">
-                <tr>
-                  <th className="px-3 py-2">
-                    <input
-                      type="checkbox"
-                      checked={selectedOrders.size > 0 && selectedOrders.size === filteredOrders.filter(o => o.status === "Cancelled" || o.status === "Completed").length}
-                      onChange={(e) => {
-                        if (e.target.checked) {
-                          selectAllDeletable();
-                        } else {
-                          setSelectedOrders(new Set());
-                        }
-                      }}
-                      className="rounded"
-                    />
-                  </th>
-                  <th className="px-3 py-2">Order ID</th>
-                  <th className="px-3 py-2">Table</th>
-                  <th className="px-3 py-2">Customer</th>
-                  <th className="px-3 py-2">Items</th>
-                  <th className="px-3 py-2">Subtotal</th>
-                  <th className="px-3 py-2">Tax</th>
-                  <th className="px-3 py-2">Total</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Time</th>
-                  <th className="px-3 py-2">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredOrders.map((o) => {
-                  const { subtotal, tax, total } = computeBill(o);
-                  return (
-                  <tr key={o.id} className="border-t border-white/10">
-                    <td className="px-3 py-3 align-top">
-                      {(o.status === "Cancelled" || o.status === "Completed") && (
-                        <input
-                          type="checkbox"
-                          checked={selectedOrders.has(o.id)}
-                          onChange={() => toggleOrderSelection(o.id)}
-                          className="rounded"
-                        />
-                      )}
-                    </td>
-                    <td className="px-3 py-3 align-top">{o.id}</td>
-                    <td className="px-3 py-3 align-top">{o.tableNumber || "-"}</td>
-                    <td className="px-3 py-3 align-top">{o.customerName || "-"}</td>
-                    <td className="px-3 py-3 align-top">
-                      {Array.isArray(o.items) && o.items.length > 0 ? (
-                        <ul className="list-disc list-inside space-y-1">
-                          {o.items.map((it, idx) => (
-                            <li key={idx}>
-                              {typeof it === "string" ? it : it?.name || "Item"}
-                              {` x${Number(it.quantity || 1)}`}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : "-"}
-                    </td>
-                    <td className="px-3 py-3 align-top">₹{subtotal.toFixed(2)}</td>
-                    <td className="px-3 py-3 align-top">₹{tax.toFixed(2)}</td>
-                    <td className="px-3 py-3 align-top">₹{total.toFixed(2)}</td>
-                    <td className="px-3 py-3 align-top">
-                      <select
-                        value={o.status || "Pending"}
-                        onChange={(e) => handleStatusChange(o.id, e.target.value)}
-                        className="rounded-lg bg-white/10 border border-white/30 px-2 py-1 text-white focus:outline-none"
-                      >
-                        {['Pending','Preparing','Ready','Served','Completed'].map(s => (
-                          <option key={s} className="bg-indigo-900" value={s}>{s}</option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="px-3 py-3 align-top">
-                      {o.timestamp?.toDate ? o.timestamp.toDate().toLocaleString() : "-"}
-                    </td>
-                    <td className="px-3 py-3 align-top space-x-2">
-                      {o.status === "Completed" && (
-                        <button 
-                          onClick={() => generateBillPDF(o)} 
-                          className="rounded-lg bg-green-500/80 px-3 py-1 hover:bg-green-500 mr-2"
-                          title="Generate Bill PDF"
-                        >
-                          📄 Bill
-                        </button>
-                      )}
-                      {(o.status === "Cancelled" || o.status === "Completed") ? (
-                        <button 
-                          onClick={() => handleDeleteOrder(o.id)} 
-                          className="rounded-lg bg-red-600/80 px-3 py-1 hover:bg-red-600"
-                          title="Delete Order Permanently"
-                        >
-                          🗑️ Delete
-                        </button>
-                      ) : (
-                        <button onClick={() => handleCancelOrder(o.id)} className="rounded-lg bg-red-500/80 px-3 py-1 hover:bg-red-500">Cancel</button>
-                      )}
-                    </td>
-                  </tr>
-                  );
-                })}
-                {filteredOrders.length === 0 && (
-                  <tr>
-                    <td className="px-3 py-6 text-center text-white/70" colSpan={11}>
-                      {orders.length === 0 ? "No orders in database" : "No orders match current filters"}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-        )}
 
-        {/* Menu */}
-        {activeTab === "menu" && (
-        <section className="bg-white/10 backdrop-blur-lg rounded-2xl border border-white/20 shadow-xl p-4 sm:p-6">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-xl font-bold text-white">Menu</h2>
-            <button
-              onClick={openAddModal}
-              className="rounded-xl bg-gradient-to-r from-green-500 to-teal-500 text-white px-4 py-2 text-sm font-semibold shadow"
-            >
-              Add Item
-            </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm text-white/90">
-              <thead className="text-left text-white/80">
-                <tr>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Category</th>
-                  <th className="px-3 py-2">Available</th>
-                  <th className="px-3 py-2">Price</th>
-                  <th className="px-3 py-2">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {menu.map((m) => (
-                  <tr key={m.id} className="border-t border-white/10">
-                    <td className="px-3 py-3 align-top">
-                      <div className="flex items-center gap-3">
-                        {m.image ? (
-                          <img src={m.image} alt={m.name} className="h-10 w-10 rounded-lg object-cover" />
+                <div className="cafe-table-wrap">
+                  <table className="cafe-table">
+                    <thead>
+                      <tr>
+                        <th>
+                          <input
+                            type="checkbox"
+                            checked={
+                              selectedOrders.size > 0 &&
+                              selectedOrders.size ===
+                              filteredOrders.filter((order) =>
+                                FINAL_STATUSES.includes(order.status)
+                              ).length
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                const ids = filteredOrders
+                                  .filter((order) =>
+                                    FINAL_STATUSES.includes(order.status)
+                                  )
+                                  .map((order) => order.id);
+
+                                setSelectedOrders(new Set(ids));
+                              } else {
+                                setSelectedOrders(new Set());
+                              }
+                            }}
+                          />
+                        </th>
+                        <th>Order ID</th>
+                        <th>Table</th>
+                        <th>Customer</th>
+                        <th>Items</th>
+                        <th>Subtotal</th>
+                        <th>Tax</th>
+                        <th>Total</th>
+                        <th>Status</th>
+                        <th>Time</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {filteredOrders.map((order) => {
+                        const { subtotal, tax, total } =
+                          computeBill(order);
+
+                        const combinedBill = getSessionBill(order);
+                        const showCombinedBill =
+                          isSessionBillRepresentative(order) &&
+                          combinedBill !== null;
+
+                        return (
+                          <tr key={order.id}>
+                            <td>
+                              {FINAL_STATUSES.includes(order.status) && (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedOrders.has(order.id)}
+                                  onChange={() =>
+                                    toggleOrderSelection(order.id)
+                                  }
+                                />
+                              )}
+                            </td>
+
+                            <td>
+                              <span className="cafe-order-id">
+                                #{order.id.slice(0, 7)}
+                              </span>
+                            </td>
+
+                            <td>
+                              <span className="cafe-table-badge">
+                                {order.tableNumber || "-"}
+                              </span>
+                            </td>
+
+                            <td>{order.customerName || "-"}</td>
+
+                            <td>
+                              <div className="cafe-order-items">
+                                {Array.isArray(order.items) &&
+                                  order.items.length > 0
+                                  ? order.items.map((item, index) => (
+                                    <div key={index}>
+                                      {typeof item === "string"
+                                        ? item
+                                        : item?.name || "Item"}
+                                      {" ×"}
+                                      {Number(item?.quantity || 1)}
+                                    </div>
+                                  ))
+                                  : "-"}
+                              </div>
+                            </td>
+
+                            <td>₹{subtotal.toFixed(2)}</td>
+                            <td>₹{tax.toFixed(2)}</td>
+
+                            <td className="cafe-price">
+                              ₹{total.toFixed(2)}
+                            </td>
+
+                            <td>
+                              <select
+                                value={order.status || "Pending"}
+                                onChange={(e) =>
+                                  handleStatusChange(
+                                    order.id,
+                                    e.target.value
+                                  )
+                                }
+                                className={`cafe-status-select status-${String(
+                                  order.status || "pending"
+                                ).toLowerCase()}`}
+                              >
+                                {[
+                                  "Pending",
+                                  "Preparing",
+                                  "Ready",
+                                  "Served",
+                                  "Completed",
+                                  "Cancelled",
+                                ].map((status) => (
+                                  <option key={status} value={status}>
+                                    {status}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+
+                            <td className="cafe-time">
+                              {getOrderDate(order)
+                                ? getOrderDate(order).toLocaleString()
+                                : "-"}
+                            </td>
+
+                            <td>
+                              <div className="flex flex-wrap gap-2">
+                                {showCombinedBill && (
+                                  <button
+                                    onClick={() =>
+                                      generateBillPDF(order)
+                                    }
+                                    className="cafe-small-button"
+                                  >
+                                    📄 Combined Bill
+                                  </button>
+                                )}
+
+                                {FINAL_STATUSES.includes(order.status) ? (
+                                  <button
+                                    onClick={() =>
+                                      handleDeleteOrder(order.id)
+                                    }
+                                    className="cafe-small-danger"
+                                  >
+                                    Delete
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() =>
+                                      handleCancelOrder(order.id)
+                                    }
+                                    className="cafe-small-danger"
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+
+                      {filteredOrders.length === 0 && (
+                        <tr>
+                          <td colSpan={11} className="cafe-empty">
+                            <div>☕</div>
+                            <strong>No orders found</strong>
+                            <p>
+                              {orders.length === 0
+                                ? "New customer orders will appear here."
+                                : "Try changing your filters."}
+                            </p>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* MENU */}
+            {activeTab === "menu" && (
+              <section className="cafe-panel">
+                <div className="cafe-section-heading">
+                  <div>
+                    <span className="cafe-eyebrow">
+                      FOOD & BEVERAGES
+                    </span>
+                    <h2>Your Menu</h2>
+                    <p>
+                      Manage products, prices and availability.
+                    </p>
+                  </div>
+
+                  <button
+                    onClick={openAddModal}
+                    className="cafe-primary-button"
+                  >
+                    + Add Menu Item
+                  </button>
+                </div>
+
+                <div className="cafe-menu-grid">
+                  {menu.map((item) => (
+                    <motion.article
+                      key={item.id}
+                      layout
+                      className="cafe-menu-card"
+                    >
+                      <div className="cafe-menu-image">
+                        {item.image ? (
+                          <img src={item.image} alt={item.name} />
                         ) : (
-                          <div className="h-10 w-10 rounded-lg bg-white/10" />
+                          <div className="cafe-menu-placeholder">
+                            ☕
+                          </div>
                         )}
-                        <div>
-                          <div className="font-semibold">{m.name}</div>
-                          <div className="text-xs text-white/70 max-w-xs">{m.description}</div>
+
+                        <span
+                          className={`cafe-availability ${item.available
+                              ? "available"
+                              : "unavailable"
+                            }`}
+                        >
+                          {item.available
+                            ? "Available"
+                            : "Unavailable"}
+                        </span>
+                      </div>
+
+                      <div className="cafe-menu-info">
+                        <span className="cafe-menu-category">
+                          {item.category || "Menu item"}
+                        </span>
+
+                        <h3>{item.name}</h3>
+
+                        <p>
+                          {item.description ||
+                            "No description added."}
+                        </p>
+
+                        <div className="cafe-menu-card-bottom">
+                          <strong>
+                            ₹{Number(item.price || 0).toFixed(2)}
+                          </strong>
+
+                          <div className="flex gap-2">
+                            <button
+                              onClick={() => openEditModal(item)}
+                              className="cafe-small-button"
+                            >
+                              Edit
+                            </button>
+
+                            <button
+                              onClick={() =>
+                                handleDeleteItem(item.id)
+                              }
+                              className="cafe-small-danger"
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    </td>
-                    <td className="px-3 py-3 align-top">{m.category || "-"}</td>
-                    <td className="px-3 py-3 align-top">{m.available ? "Yes" : "No"}</td>
-                    <td className="px-3 py-3 align-top">₹{Number(m.price || 0).toFixed(2)}</td>
-                    <td className="px-3 py-3 align-top space-x-2">
-                      <button onClick={() => openEditModal(m)} className="rounded-lg bg-white/10 px-3 py-1 hover:bg-white/20">Edit</button>
-                      <button onClick={() => handleDeleteItem(m.id)} className="rounded-lg bg-red-500/80 px-3 py-1 hover:bg-red-500">Delete</button>
-                    </td>
-                  </tr>
-                ))}
-                {menu.length === 0 && (
-                  <tr>
-                    <td className="px-3 py-6 text-center text-white/70" colSpan={4}>No menu items</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-        )}
+                    </motion.article>
+                  ))}
 
-        {/* Settings */}
-        {activeTab === "settings" && (
-        <section className="bg-white/10 backdrop-blur-lg rounded-2xl border border-white/20 shadow-xl p-4 sm:p-6 text-white">
-          <h2 className="text-xl font-bold mb-4">Settings</h2>
-          <form onSubmit={saveSettings} className="grid grid-cols-1 sm:grid-cols-2 gap-4" onChange={() => setIsEditingSettings(true)}>
-            <div>
-              <label className="block mb-1 text-white/80">Restaurant Name</label>
-              <input 
-                value={settings.restaurantName} 
-                onChange={(e) => setSettings({ ...settings, restaurantName: e.target.value })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                required
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-white/80">Tax Percent</label>
-              <input 
-                type="number" 
-                step="0.01" 
-                value={settings.taxPercent}
-                onChange={(e) => setSettings({ ...settings, taxPercent: e.target.value === '' ? '' : Number(e.target.value) })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                required
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-white/80">Logo URL</label>
-              <input 
-                value={settings.logoURL} 
-                onChange={(e) => setSettings({ ...settings, logoURL: e.target.value })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                placeholder="https://example.com/logo.png"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-white/80">Contact Email</label>
-              <input 
-                value={settings.contact} 
-                onChange={(e) => setSettings({ ...settings, contact: e.target.value })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                placeholder="contact@example.com"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-white/80">Address</label>
-              <input 
-                value={settings.address} 
-                onChange={(e) => setSettings({ ...settings, address: e.target.value })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                placeholder="123 Main St, City"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-white/80">Phone Number</label>
-              <input 
-                value={settings.phone} 
-                onChange={(e) => setSettings({ ...settings, phone: e.target.value })} 
-                className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white" 
-                placeholder="+1 (555) 123-4567"
-              />
-            </div>
-            <div className="sm:col-span-2 flex justify-end">
-              <button 
-                disabled={savingSettings} 
-                className="rounded-xl bg-gradient-to-r from-red-500 to-pink-500 px-6 py-3 font-semibold"
-              >
-                {savingSettings ? "Saving..." : "Save Settings"}
-              </button>
-            </div>
-          </form>
-        </section>
-        )}
+                  {menu.length === 0 && (
+                    <div className="cafe-empty cafe-menu-empty">
+                      <div>🍰</div>
+                      <strong>Your menu is empty</strong>
+                      <p>Add your first item to get started.</p>
 
-        {/* Reports */}
-        {activeTab === "reports" && (
-        <section className="bg-white/10 backdrop-blur-lg rounded-2xl border border-white/20 shadow-xl p-4 sm:p-6 text-white">
-          <h2 className="text-xl font-bold mb-6">Billing & Reports</h2>
-          
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Sales Reports */}
-            <div className="bg-white/5 rounded-xl p-6">
-              <h3 className="text-lg font-semibold mb-4">Sales Reports</h3>
-              <div className="flex flex-wrap gap-2 mb-4">
-                <input type="date" value={reportRange.from} onChange={(e) => setReportRange({ ...reportRange, from: e.target.value })} className="rounded-lg bg-white/10 border border-white/30 px-3 py-2" />
-                <input type="date" value={reportRange.to} onChange={(e) => setReportRange({ ...reportRange, to: e.target.value })} className="rounded-lg bg-white/10 border border-white/30 px-3 py-2" />
-                <button onClick={exportSalesCSV} className="rounded-xl bg-white/10 border border-white/30 px-4 py-2 hover:bg-white/20">Export CSV</button>
-              </div>
-              <p className="text-white/80 text-sm">Export sales data for the selected date range in CSV format.</p>
-            </div>
+                      <button
+                        onClick={openAddModal}
+                        className="cafe-primary-button"
+                      >
+                        Add Menu Item
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
 
-            {/* QR Code Generator */}
-            <div>
-              <QRCodeGenerator />
-            </div>
-          </div>
-          
-          <div className="mt-6 p-4 bg-blue-500/10 border border-blue-500/20 rounded-lg">
-            <h4 className="text-blue-300 font-medium mb-2">📄 PDF Bills</h4>
-            <p className="text-white/80 text-sm">To generate PDF bills, click the "📄 Bill" button next to completed orders in the Orders tab.</p>
-          </div>
-        </section>
-        )}
+            {/* SETTINGS */}
+            {activeTab === "settings" && (
+              <section className="cafe-panel">
+                <div className="cafe-section-heading">
+                  <div>
+                    <span className="cafe-eyebrow">
+                      PERSONALIZE YOUR CAFÉ
+                    </span>
+                    <h2>Restaurant Settings</h2>
+                    <p>
+                      Update the details customers see on your menu.
+                    </p>
+                  </div>
 
-        {/* Staff */}
-        {activeTab === "staff" && (
-        <section className="bg-white/10 backdrop-blur-lg rounded-2xl border border-white/20 shadow-xl p-4 sm:p-6 text-white">
-          <h2 className="text-xl font-bold mb-4">Staff Management</h2>
-          <form onSubmit={addStaff} className="grid grid-cols-1 sm:grid-cols-5 gap-3 mb-4">
-            <input 
-              value={staffForm.name} 
-              onChange={(e) => setStaffForm({ ...staffForm, name: e.target.value })} 
-              placeholder="Name" 
-              className="rounded-xl bg-white/10 border border-white/30 px-3 py-2" 
-            />
-            <input 
-              value={staffForm.email} 
-              onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })} 
-              placeholder="Email" 
-              className="rounded-xl bg-white/10 border border-white/30 px-3 py-2" 
-            />
-            <input 
-              type="password" 
-              value={staffForm.password} 
-              onChange={(e) => setStaffForm({ ...staffForm, password: e.target.value })} 
-              placeholder="Password" 
-              className="rounded-xl bg-white/10 border border-white/30 px-3 py-2" 
-            />
-            <select 
-              value={staffForm.role} 
-              onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value })} 
-              className="rounded-xl bg-white/10 border border-white/30 px-3 py-2"
-            >
-              <option value="staff">Staff</option>
-              <option value="admin">Admin</option>
-            </select>
-            <button className="rounded-xl bg-gradient-to-r from-green-500 to-teal-500 px-4 py-2 font-semibold">Add Staff</button>
-          </form>
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm text-white/90">
-              <thead className="text-left text-white/80">
-                <tr>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Email</th>
-                  <th className="px-3 py-2">Role</th>
-                  <th className="px-3 py-2">Created</th>
-                  <th className="px-3 py-2">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {staff.map((s) => (
-                  <tr key={s.id} className="border-t border-white/10">
-                    <td className="px-3 py-3">{s.name || "-"}</td>
-                    <td className="px-3 py-3">{s.email}</td>
-                    <td className="px-3 py-3">
-                      <span className={`px-2 py-1 rounded-full text-xs ${
-                        s.role === 'admin' 
-                          ? 'bg-red-500/20 text-red-300' 
-                          : 'bg-blue-500/20 text-blue-300'
-                      }`}>
-                        {s.role}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3">{s.createdAt?.toDate ? s.createdAt.toDate().toLocaleString() : "-"}</td>
-                    <td className="px-3 py-3">
-                      {s.role !== 'admin' && (
-                        <button 
-                          onClick={() => deleteStaff(s.id, s.email)}
-                          className="rounded-lg bg-red-500/80 px-3 py-1 hover:bg-red-500 text-sm"
-                        >
-                          Delete
-                        </button>
+                  <div className="cafe-settings-icon">⚙️</div>
+                </div>
+
+                <form
+                  onSubmit={saveSettings}
+                  className="cafe-settings-form"
+                  onChange={() => {
+                    setIsEditingSettings(true);
+                    editingSettingsRef.current = true;
+                  }}
+                >
+                  <div>
+                    <label>Restaurant Name</label>
+                    <input
+                      value={settings.restaurantName}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          restaurantName: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label>Tax Percentage (%)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.01"
+                      value={settings.taxPercent}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          taxPercent:
+                            e.target.value === ""
+                              ? ""
+                              : Number(e.target.value),
+                        })
+                      }
+                      className={inputClass}
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label>Logo URL</label>
+                    <input
+                      value={settings.logoURL}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          logoURL: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                      placeholder="https://example.com/logo.png"
+                    />
+                  </div>
+
+                  <div>
+                    <label>Contact Email</label>
+                    <input
+                      type="email"
+                      value={settings.contact}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          contact: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                      placeholder="contact@example.com"
+                    />
+                  </div>
+
+                  <div>
+                    <label>Restaurant Address</label>
+                    <input
+                      value={settings.address}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          address: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                      placeholder="Restaurant address"
+                    />
+                  </div>
+
+                  <div>
+                    <label>Phone Number</label>
+                    <input
+                      value={settings.phone}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          phone: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                      placeholder="Phone number"
+                    />
+                  </div>
+
+                  <div className="cafe-settings-submit">
+                    <button
+                      disabled={savingSettings}
+                      className="cafe-primary-button"
+                    >
+                      {savingSettings ? "Saving..." : "Save Settings"}
+                    </button>
+                  </div>
+                </form>
+              </section>
+            )}
+
+            {/* REPORTS */}
+            {activeTab === "reports" && (
+              <section className="cafe-panel">
+                <div className="cafe-section-heading">
+                  <div>
+                    <span className="cafe-eyebrow">
+                      BUSINESS INSIGHTS
+                    </span>
+                    <h2>Reports & Billing</h2>
+                    <p>
+                      Export sales records and manage table QR codes.
+                    </p>
+                  </div>
+
+                  <div className="cafe-settings-icon">📊</div>
+                </div>
+
+                <div className="cafe-report-grid">
+                  <div className="cafe-report-card">
+                    <div className="cafe-report-icon">📈</div>
+                    <h3>Sales Reports</h3>
+                    <p>
+                      Select a date range and export your sales data as a
+                      CSV spreadsheet.
+                    </p>
+
+                    <div className="space-y-3">
+                      <div>
+                        <label>From Date</label>
+                        <input
+                          type="date"
+                          value={reportRange.from}
+                          onChange={(e) =>
+                            setReportRange({
+                              ...reportRange,
+                              from: e.target.value,
+                            })
+                          }
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div>
+                        <label>To Date</label>
+                        <input
+                          type="date"
+                          value={reportRange.to}
+                          onChange={(e) =>
+                            setReportRange({
+                              ...reportRange,
+                              to: e.target.value,
+                            })
+                          }
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <button
+                        onClick={exportSalesCSV}
+                        className="cafe-primary-button w-full"
+                      >
+                        ↓ Export Sales CSV
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="cafe-report-card cafe-qr-card">
+                    <div className="cafe-report-icon">▦</div>
+                    <h3>Table QR Management</h3>
+                    <p>
+                      Generate and manage QR codes for your café tables.
+                    </p>
+
+                    <QRCodeGenerator />
+                  </div>
+                </div>
+
+                <div className="cafe-pdf-note">
+                  <span>📄</span>
+
+                  <div>
+                    <strong>Combined PDF Bills</strong>
+                    <p>
+                      One combined bill appears beside the first order in
+                      a table session after all orders in that session
+                      are completed or cancelled. Cancelled orders are
+                      excluded from the bill.
+                    </p>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* STAFF */}
+            {activeTab === "staff" && (
+              <section className="cafe-panel">
+                <div className="cafe-section-heading">
+                  <div>
+                    <span className="cafe-eyebrow">YOUR TEAM</span>
+                    <h2>Staff Management</h2>
+                    <p>
+                      Create and manage your café staff accounts.
+                    </p>
+                  </div>
+
+                  <div className="cafe-settings-icon">👥</div>
+                </div>
+
+                <form onSubmit={addStaff} className="cafe-staff-form">
+                  <div>
+                    <label>Full Name</label>
+                    <input
+                      value={staffForm.name}
+                      onChange={(e) =>
+                        setStaffForm({
+                          ...staffForm,
+                          name: e.target.value,
+                        })
+                      }
+                      placeholder="Staff name"
+                      className={inputClass}
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label>Email Address</label>
+                    <input
+                      type="email"
+                      value={staffForm.email}
+                      onChange={(e) =>
+                        setStaffForm({
+                          ...staffForm,
+                          email: e.target.value,
+                        })
+                      }
+                      placeholder="staff@example.com"
+                      className={inputClass}
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label>Password</label>
+                    <input
+                      type="password"
+                      value={staffForm.password}
+                      onChange={(e) =>
+                        setStaffForm({
+                          ...staffForm,
+                          password: e.target.value,
+                        })
+                      }
+                      placeholder="Minimum 6 characters"
+                      className={inputClass}
+                      minLength={6}
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label>Role</label>
+                    <select
+                      value={staffForm.role}
+                      onChange={(e) =>
+                        setStaffForm({
+                          ...staffForm,
+                          role: e.target.value,
+                        })
+                      }
+                      className={inputClass}
+                    >
+                      <option value="staff">Staff</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                  </div>
+
+                  <div className="cafe-staff-submit">
+                    <button className="cafe-primary-button w-full">
+                      + Add Staff Member
+                    </button>
+                  </div>
+                </form>
+
+                <div className="cafe-team-heading">
+                  <h3>Team Members</h3>
+                  <span>{staff.length} registered</span>
+                </div>
+
+                <div className="cafe-table-wrap">
+                  <table className="cafe-table">
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>Email</th>
+                        <th>Role</th>
+                        <th>Created</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {staff.map((member) => (
+                        <tr key={member.id}>
+                          <td>
+                            <div className="cafe-member">
+                              <div className="cafe-member-avatar">
+                                {(member.name || "S")
+                                  .charAt(0)
+                                  .toUpperCase()}
+                              </div>
+
+                              {member.name || "-"}
+                            </div>
+                          </td>
+
+                          <td>{member.email}</td>
+
+                          <td>
+                            <span
+                              className={`cafe-role ${member.role === "admin"
+                                  ? "admin"
+                                  : "staff"
+                                }`}
+                            >
+                              {member.role}
+                            </span>
+                          </td>
+
+                          <td>
+                            {member.createdAt?.toDate
+                              ? member.createdAt
+                                .toDate()
+                                .toLocaleString()
+                              : "-"}
+                          </td>
+
+                          <td>
+                            {member.role !== "admin" ? (
+                              <button
+                                onClick={() =>
+                                  deleteStaff(member.id, member.email)
+                                }
+                                className="cafe-small-danger"
+                              >
+                                Remove
+                              </button>
+                            ) : (
+                              <span className="cafe-protected">
+                                Protected
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+
+                      {staff.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="cafe-empty">
+                            No staff members found.
+                          </td>
+                        </tr>
                       )}
-                      {s.role === 'admin' && (
-                        <span className="text-white/50 text-sm">Protected</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {staff.length === 0 && (
-                  <tr><td className="px-3 py-6 text-center text-white/70" colSpan={5}>No staff yet</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-        )}
-      </div>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+          </motion.div>
+        </AnimatePresence>
 
-      {/* Modal */}
-      
+        {/* FOOTER */}
+        <footer className="cafe-footer">
+          <span>☕ {settings.restaurantName || "Smart Café"}</span>
+          <span>Made for better café management</span>
+        </footer>
+      </main>
+
+      {/* MENU ADD / EDIT MODAL */}
       <AnimatePresence>
         {isMenuModalOpen && (
           <motion.div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            className="cafe-modal-overlay cafe-menu-overlay"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
           >
-            <div className="absolute inset-0 bg-black/50" onClick={closeModal} />
+            <div
+              className="cafe-modal-backdrop"
+              onClick={closeModal}
+            />
+
             <motion.div
-              initial={{ y: 40, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 40, opacity: 0 }}
-              transition={{ type: "spring", stiffness: 300, damping: 28 }}
-              className="relative z-10 w-full max-w-lg rounded-2xl bg-white/10 backdrop-blur-xl border border-white/20 p-6 text-white"
+              initial={{ opacity: 0, y: 25, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 20, scale: 0.98 }}
+              transition={{ duration: 0.22 }}
+              className="cafe-modal cafe-menu-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="menu-modal-title"
             >
-              <div className="mb-4">
-                <h3 className="text-xl font-bold">{editingItem ? "Edit Item" : "Add Item"}</h3>
+              <div className="cafe-menu-modal-header">
+                <div className="cafe-menu-modal-title">
+                  <span className="cafe-menu-modal-icon">☕</span>
+
+                  <div>
+                    <span className="cafe-eyebrow">
+                      CAFÉ MENU MANAGEMENT
+                    </span>
+
+                    <h2 id="menu-modal-title">
+                      {editingItem
+                        ? "Edit Menu Item"
+                        : "Add Menu Item"}
+                    </h2>
+
+                    <p>
+                      {editingItem
+                        ? "Update the details of your menu item."
+                        : "Add something delicious to your café menu."}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={closeModal}
+                  className="cafe-menu-close"
+                  aria-label="Close modal"
+                >
+                  ✕
+                </button>
               </div>
-              <form onSubmit={handleMenuSubmit} className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <input
-                    value={menuForm.name}
-                    onChange={(e) => setMenuForm({ ...menuForm, name: e.target.value })}
-                    placeholder="Name"
-                    className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-white/60"
-                  />
-                  <input
-                    value={menuForm.category}
-                    onChange={(e) => setMenuForm({ ...menuForm, category: e.target.value })}
-                    placeholder="Category"
-                    className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-white/60"
-                  />
+
+              <form
+                onSubmit={handleMenuSubmit}
+                className="cafe-menu-form"
+              >
+                <div className="cafe-form-section">
+                  <div className="cafe-form-section-heading">
+                    <span className="cafe-form-section-number">
+                      01
+                    </span>
+
+                    <div>
+                      <h3>Basic Information</h3>
+                      <p>
+                        Enter the name and category of your item.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="cafe-menu-form-grid">
+                    <div className="cafe-field">
+                      <label htmlFor="menu-item-name">
+                        Item Name <span>*</span>
+                      </label>
+
+                      <input
+                        id="menu-item-name"
+                        type="text"
+                        value={menuForm.name}
+                        onChange={(e) =>
+                          setMenuForm((previous) => ({
+                            ...previous,
+                            name: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. Cappuccino"
+                        required
+                      />
+                    </div>
+
+                    <div className="cafe-field">
+                      <label htmlFor="menu-item-category">
+                        Category
+                      </label>
+
+                      <input
+                        id="menu-item-category"
+                        type="text"
+                        value={menuForm.category}
+                        onChange={(e) =>
+                          setMenuForm((previous) => ({
+                            ...previous,
+                            category: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. Coffee, Desserts"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="cafe-field">
+                    <label htmlFor="menu-item-description">
+                      Description
+                    </label>
+
+                    <textarea
+                      id="menu-item-description"
+                      value={menuForm.description}
+                      onChange={(e) =>
+                        setMenuForm((previous) => ({
+                          ...previous,
+                          description: e.target.value,
+                        }))
+                      }
+                      placeholder="Describe the ingredients, flavour and serving style..."
+                      rows={3}
+                    />
+
+                    <span className="cafe-field-hint">
+                      A short description helps customers choose.
+                    </span>
+                  </div>
                 </div>
-                <textarea
-                  value={menuForm.description}
-                  onChange={(e) => setMenuForm({ ...menuForm, description: e.target.value })}
-                  placeholder="Description"
-                  className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-white/60"
-                  rows={3}
-                />
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={menuForm.price}
-                    onChange={(e) => setMenuForm({ ...menuForm, price: e.target.value })}
-                    placeholder="Price"
-                    className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-white/60"
-                  />
-                  <input
-                    value={menuForm.image}
-                    onChange={(e) => setMenuForm({ ...menuForm, image: e.target.value })}
-                    placeholder="Image URL"
-                    className="w-full rounded-xl bg-white/10 border border-white/30 px-4 py-3 text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-white/60"
-                  />
+
+                <div className="cafe-form-section">
+                  <div className="cafe-form-section-heading">
+                    <span className="cafe-form-section-number">
+                      02
+                    </span>
+
+                    <div>
+                      <h3>Pricing</h3>
+                      <p>Set the selling price for this item.</p>
+                    </div>
+                  </div>
+
+                  <div className="cafe-field cafe-price-field">
+                    <label htmlFor="menu-item-price">
+                      Price (₹) <span>*</span>
+                    </label>
+
+                    <div className="cafe-price-input-wrap">
+                      <span>₹</span>
+
+                      <input
+                        id="menu-item-price"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={menuForm.price}
+                        onChange={(e) =>
+                          setMenuForm((previous) => ({
+                            ...previous,
+                            price: e.target.value,
+                          }))
+                        }
+                        placeholder="0.00"
+                        required
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
-                  <label className="flex items-center gap-2"><input type="checkbox" checked={menuForm.available} onChange={(e) => setMenuForm({ ...menuForm, available: e.target.checked })} /> Available</label>
-                  <input type="file" accept="image/*" onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      const url = await handleImageUpload(file);
-                      if (url) setMenuForm((f) => ({ ...f, image: url }));
-                    }
-                  }} className="text-white/80" />
+
+                <div className="cafe-form-section">
+                  <div className="cafe-form-section-heading">
+                    <span className="cafe-form-section-number">
+                      03
+                    </span>
+
+                    <div>
+                      <h3>Product Image</h3>
+                      <p>
+                        Add a photo to make your menu more attractive.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="cafe-field">
+                    <label htmlFor="menu-item-image">
+                      Image URL
+                    </label>
+
+                    <input
+                      id="menu-item-image"
+                      type="url"
+                      value={menuForm.image}
+                      onChange={(e) =>
+                        setMenuForm((previous) => ({
+                          ...previous,
+                          image: e.target.value,
+                        }))
+                      }
+                      placeholder="https://example.com/your-food-image.jpg"
+                    />
+                  </div>
+
+                  {menuForm.image && (
+                    <div className="cafe-image-preview">
+                      <img
+                        src={menuForm.image}
+                        alt="Menu item preview"
+                        onError={(e) => {
+                          e.currentTarget.style.display = "none";
+                        }}
+                      />
+
+                      <div className="cafe-image-preview-footer">
+                        <span>Image Preview</span>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMenuForm((previous) => ({
+                              ...previous,
+                              image: "",
+                            }))
+                          }
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center justify-end gap-3 pt-2">
-                  <button type="button" onClick={closeModal} className="rounded-xl bg-white/10 px-4 py-2 hover:bg-white/20">Cancel</button>
-                  <button type="submit" className="rounded-xl bg-gradient-to-r from-red-500 to-pink-500 px-4 py-2 font-semibold">Save</button>
+
+                <div className="cafe-availability-card">
+                  <div className="cafe-availability-text">
+                    <span className="cafe-availability-icon">✓</span>
+
+                    <div>
+                      <strong>Available for customers</strong>
+
+                      <p>
+                        {menuForm.available
+                          ? "Customers can see and order this item."
+                          : "This item will be unavailable to customers."}
+                      </p>
+                    </div>
+                  </div>
+
+                  <label className="cafe-switch">
+                    <input
+                      type="checkbox"
+                      checked={menuForm.available}
+                      onChange={(e) =>
+                        setMenuForm((previous) => ({
+                          ...previous,
+                          available: e.target.checked,
+                        }))
+                      }
+                    />
+
+                    <span className="cafe-switch-slider" />
+                  </label>
+                </div>
+
+                <div className="cafe-menu-modal-footer">
+                  <button
+                    type="button"
+                    onClick={closeModal}
+                    className="cafe-modal-cancel"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={imageUploading}
+                    className="cafe-modal-submit"
+                  >
+                    {imageUploading
+                      ? "Uploading image..."
+                      : editingItem
+                        ? "Save Changes"
+                        : "Add Menu Item"}
+
+                    {!imageUploading && <span>→</span>}
+                  </button>
                 </div>
               </form>
             </motion.div>
