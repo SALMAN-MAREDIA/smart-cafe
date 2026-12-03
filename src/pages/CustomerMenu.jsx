@@ -64,11 +64,12 @@ const ORDER_STEPS = [
 
 const CustomerMenu = () => {
   const [tableToken] = useState(
-    () =>
-      new URLSearchParams(window.location.search).get("token") || ""
+    () => new URLSearchParams(window.location.search).get("token") || ""
   );
 
   const [tableNumber, setTableNumber] = useState(null);
+  const [sessionId, setSessionId] = useState("");
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [accessLoading, setAccessLoading] = useState(true);
   const [accessError, setAccessError] = useState("");
 
@@ -102,14 +103,15 @@ const CustomerMenu = () => {
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [priceRange, setPriceRange] = useState("all");
 
-  // Keep this browser tab's order tokens so customers can still
-  // see their orders if they refresh the menu page.
   const trackingStorageKey = `cafeTrackedOrders:${tableToken}`;
 
   const [trackedOrders, setTrackedOrders] = useState(() => {
     try {
+      const token =
+        new URLSearchParams(window.location.search).get("token") || "";
+
       const saved = sessionStorage.getItem(
-        `cafeTrackedOrders:${new URLSearchParams(window.location.search).get("token") || ""}`
+        `cafeTrackedOrders:${token}`
       );
 
       return saved ? JSON.parse(saved) : [];
@@ -119,13 +121,11 @@ const CustomerMenu = () => {
     }
   });
 
-  // Live status data for each tracked order.
   const [liveOrderStatuses, setLiveOrderStatuses] = useState({});
   const [trackingErrors, setTrackingErrors] = useState({});
 
   const menuCol = useMemo(() => collection(db, "menu"), []);
 
-  // Generate a cryptographically secure random token.
   const generateSecureToken = () => {
     if (!window.crypto?.getRandomValues) {
       throw new Error(
@@ -141,9 +141,10 @@ const CustomerMenu = () => {
       .join("");
   };
 
-  // Validate the permanent table QR token.
+  // Validate the permanent QR token and require an active staff-created session.
   useEffect(() => {
     let cancelled = false;
+    let unsubscribeSession = null;
 
     const validateTableToken = async () => {
       if (!tableToken) {
@@ -162,6 +163,7 @@ const CustomerMenu = () => {
 
         if (!tokenSnap.exists()) {
           setAccessError("This table QR code is invalid.");
+          setAccessLoading(false);
           return;
         }
 
@@ -174,17 +176,76 @@ const CustomerMenu = () => {
           setAccessError(
             "This table QR code is inactive or invalid."
           );
+          setAccessLoading(false);
           return;
         }
 
-        setTableNumber(tokenData.tableNumber);
+        const currentTable = tokenData.tableNumber;
+        const sessionRef = doc(db, "tableSessions", currentTable);
+        const sessionSnap = await getDoc(sessionRef);
+
+        if (cancelled) return;
+
+        if (
+          !sessionSnap.exists() ||
+          sessionSnap.data().active !== true ||
+          !sessionSnap.data().sessionId
+        ) {
+          setAccessError(
+            "This table is not currently accepting orders. Please contact café staff."
+          );
+          setAccessLoading(false);
+          return;
+        }
+
+        const currentSessionId = sessionSnap.data().sessionId;
+        const storageKey = `cafeSession:${tableToken}`;
+        const savedSessionId = sessionStorage.getItem(storageKey);
+
+        if (savedSessionId && savedSessionId !== currentSessionId) {
+          setAccessError(
+            "Your previous table session has ended. Please contact café staff."
+          );
+          setAccessLoading(false);
+          return;
+        }
+
+        if (!savedSessionId) {
+          sessionStorage.setItem(storageKey, currentSessionId);
+        }
+
+        setTableNumber(currentTable);
+        setSessionId(currentSessionId);
         setAccessError("");
+
+        // Monitor the active session for closure or replacement.
+        unsubscribeSession = onSnapshot(
+          sessionRef,
+          (snapshot) => {
+            if (cancelled) return;
+
+            if (
+              !snapshot.exists() ||
+              snapshot.data().active !== true ||
+              snapshot.data().sessionId !== currentSessionId
+            ) {
+              setSessionExpired(true);
+              setCart([]);
+              setShowCart(false);
+              setShowCheckout(false);
+            }
+          },
+          (error) => {
+            console.error("Session listener error:", error);
+            setSessionExpired(true);
+          }
+        );
       } catch (error) {
-        console.error("Table token validation error:", error);
+        console.error("Table validation error:", error);
 
         if (!cancelled) {
           setAccessError(
-            "Unable to validate this QR code. Please try again."
+            "Unable to validate your table. Please try again."
           );
         }
       } finally {
@@ -198,12 +259,16 @@ const CustomerMenu = () => {
 
     return () => {
       cancelled = true;
+
+      if (unsubscribeSession) {
+        unsubscribeSession();
+      }
     };
   }, [tableToken]);
 
   // Load menu and restaurant settings.
   useEffect(() => {
-    if (!tableNumber) return;
+    if (!tableNumber || sessionExpired) return;
 
     setMenuLoading(true);
 
@@ -249,7 +314,7 @@ const CustomerMenu = () => {
     loadSettings();
 
     return () => unsubscribeMenu();
-  }, [menuCol, tableNumber]);
+  }, [menuCol, tableNumber, sessionExpired]);
 
   // Save tracked orders in this browser tab.
   useEffect(() => {
@@ -268,11 +333,7 @@ const CustomerMenu = () => {
     if (!tableNumber || trackedOrders.length === 0) return;
 
     const unsubscribers = trackedOrders.map((trackingToken) => {
-      const statusRef = doc(
-        db,
-        "orderStatus",
-        trackingToken
-      );
+      const statusRef = doc(db, "orderStatus", trackingToken);
 
       return onSnapshot(
         statusRef,
@@ -298,10 +359,7 @@ const CustomerMenu = () => {
           }
         },
         (error) => {
-          console.error(
-            "Order tracking listener error:",
-            error
-          );
+          console.error("Order tracking listener error:", error);
 
           setTrackingErrors((previous) => ({
             ...previous,
@@ -317,7 +375,6 @@ const CustomerMenu = () => {
     };
   }, [trackedOrders, tableNumber]);
 
-  // Menu categories.
   const categories = useMemo(() => {
     const cats = [
       ...new Set(menu.map((item) => item.category).filter(Boolean))
@@ -326,7 +383,6 @@ const CustomerMenu = () => {
     return ["all", ...cats];
   }, [menu]);
 
-  // Filter menu items.
   const filteredMenu = useMemo(() => {
     return menu.filter((item) => {
       const search = searchTerm.toLowerCase();
@@ -352,8 +408,9 @@ const CustomerMenu = () => {
     });
   }, [menu, searchTerm, selectedCategory, priceRange]);
 
-  // Cart functions.
   const addToCart = (item) => {
+    if (sessionExpired) return;
+
     setCart((previous) => {
       const existing = previous.find(
         (cartItem) => cartItem.id === item.id
@@ -404,7 +461,6 @@ const CustomerMenu = () => {
     0
   );
 
-  // Calculate cart subtotal, tax and total.
   const getCartTotal = () => {
     const subtotal = cart.reduce(
       (sum, item) =>
@@ -423,15 +479,18 @@ const CustomerMenu = () => {
     };
   };
 
-  // Place an order inside the active table session.
+  // Place an order only inside the existing active session.
+  // Never create or reactivate a session from the customer page.
   const placeOrder = async () => {
     if (
       !tableNumber ||
       !ALLOWED_TABLES.includes(tableNumber) ||
-      !tableToken
+      !tableToken ||
+      !sessionId ||
+      sessionExpired
     ) {
       alert(
-        "Invalid table QR code. Please scan your table QR code again."
+        "Your table session has expired. Please contact café staff."
       );
       return;
     }
@@ -460,97 +519,67 @@ const CustomerMenu = () => {
         quantity: Number(item.quantity) || 1
       }));
 
-      // Create unique document references before transaction.
       const orderRef = doc(collection(db, "orders"));
       const trackingToken = generateSecureToken();
       const statusRef = doc(db, "orderStatus", trackingToken);
       const sessionRef = doc(db, "tableSessions", tableNumber);
 
-      // One transaction creates the order and public status.
-      const sessionId = await runTransaction(
-        db,
-        async (transaction) => {
-          const sessionSnap = await transaction.get(sessionRef);
+      await runTransaction(db, async (transaction) => {
+        const sessionSnap = await transaction.get(sessionRef);
 
-          let activeSessionId;
-
-          if (
-            sessionSnap.exists() &&
-            sessionSnap.data().active === true &&
-            sessionSnap.data().sessionId
-          ) {
-            // Reuse existing active session.
-            activeSessionId = sessionSnap.data().sessionId;
-
-            // Only update if necessary.
-            if (sessionSnap.data().tableToken !== tableToken) {
-              transaction.update(sessionRef, {
-                tableToken
-              });
-            }
-          } else {
-            // Previous session is closed or does not exist.
-            // Generate a completely new session ID.
-            activeSessionId = generateSecureToken();
-
-            transaction.set(sessionRef, {
-              sessionId: activeSessionId,
-              tableNumber,
-              tableToken,
-              active: true,
-              startedAt: serverTimestamp(),
-              closedAt: null
-            });
-          }
-
-          const orderData = {
-            tableNumber,
-            tableToken,
-            sessionId: activeSessionId,
-
-            trackingToken,
-
-            customerName: customerInfo.name.trim(),
-            customerPhone: customerInfo.phone.trim(),
-            customerEmail: customerInfo.email.trim(),
-
-            items: cleanItems,
-
-            status: "Pending",
-
-            timestamp: serverTimestamp(),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-
-            taxPercent: Number(settings.taxPercent || 0),
-            subtotal,
-            tax,
-            total
-          };
-
-          // Private order document.
-          transaction.set(orderRef, orderData);
-
-          // Public-safe order status document.
-          transaction.set(statusRef, {
-            trackingToken,
-            orderId: orderRef.id,
-            tableNumber,
-            status: "Pending",
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
-
-          return activeSessionId;
+        if (!sessionSnap.exists()) {
+          throw new Error("TABLE_SESSION_EXPIRED");
         }
-      );
 
-      console.log("Order created:", orderRef.id);
-      console.log("Session ID:", sessionId);
+        const currentSession = sessionSnap.data();
+
+        if (
+          currentSession.active !== true ||
+          currentSession.sessionId !== sessionId ||
+          currentSession.tableToken !== tableToken
+        ) {
+          throw new Error("TABLE_SESSION_EXPIRED");
+        }
+
+        const orderData = {
+          tableNumber,
+          tableToken,
+          sessionId,
+          trackingToken,
+
+          customerName: customerInfo.name.trim(),
+          customerPhone: customerInfo.phone.trim(),
+          customerEmail: customerInfo.email.trim(),
+
+          items: cleanItems,
+
+          status: "Pending",
+
+          timestamp: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+
+          taxPercent: Number(settings.taxPercent || 0),
+          subtotal,
+          tax,
+          total
+        };
+
+        transaction.set(orderRef, orderData);
+
+        transaction.set(statusRef, {
+          trackingToken,
+          orderId: orderRef.id,
+          tableNumber,
+          sessionId,
+          status: "Pending",
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      });
 
       setLastOrderId(orderRef.id);
 
-      // Add the new order to the customer's live tracking list.
       setTrackedOrders((previous) =>
         previous.includes(trackingToken)
           ? previous
@@ -571,18 +600,24 @@ const CustomerMenu = () => {
       window.setTimeout(() => {
         setOrderSuccess(false);
       }, 6000);
-
     } catch (error) {
       console.error("Error placing order:", error);
 
-      if (error.code === "permission-denied") {
+      if (
+        error.message === "TABLE_SESSION_EXPIRED" ||
+        error.code === "permission-denied"
+      ) {
+        setSessionExpired(true);
+        setCart([]);
+        setShowCart(false);
+        setShowCheckout(false);
+
         alert(
-          "Order could not be placed because Firestore permissions rejected it. Verify that the latest Firestore rules are published."
+          "Your table session has ended or is no longer valid. Please contact café staff."
         );
       } else {
         alert(
-          error.message ||
-          "Error placing order. Please try again."
+          error.message || "Error placing order. Please try again."
         );
       }
     } finally {
@@ -590,14 +625,12 @@ const CustomerMenu = () => {
     }
   };
 
-  // Get the correct progress step for an order.
   const getOrderStep = (status) => {
     return ORDER_STEPS.findIndex(
       (step) => step.status === status
     );
   };
 
-  // Remove an order from this browser's tracking list.
   const removeTrackedOrder = (trackingToken) => {
     const confirmed = window.confirm(
       "Remove this order from your tracking list? This will not cancel the order."
@@ -653,7 +686,7 @@ const CustomerMenu = () => {
           </div>
 
           <h2 className="text-2xl font-bold text-[#35251e] mb-3">
-            Invalid Table QR
+            Table Unavailable
           </h2>
 
           <p className="text-[#806d60] mb-5">
@@ -661,7 +694,33 @@ const CustomerMenu = () => {
           </p>
 
           <div className="bg-[#f7f3ed] rounded-xl p-4 text-sm text-[#a66a3f] font-semibold">
-            Please scan the QR code provided at your restaurant table.
+            Please contact café staff to activate your table session.
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Expired session screen.
+  if (sessionExpired) {
+    return (
+      <div className="min-h-screen bg-[#f7f3ed] flex items-center justify-center p-5">
+        <div className="bg-white rounded-3xl p-8 shadow-xl border border-[#eadfd3] text-center max-w-md w-full">
+          <div className="w-20 h-20 rounded-full bg-amber-50 flex items-center justify-center mx-auto mb-6">
+            <Clock className="w-10 h-10 text-amber-600" />
+          </div>
+
+          <h2 className="text-2xl font-bold text-[#35251e] mb-3">
+            Table Session Ended
+          </h2>
+
+          <p className="text-[#806d60] mb-5">
+            This table session has been closed. Online ordering is no longer
+            available through this session.
+          </p>
+
+          <div className="bg-[#f7f3ed] rounded-xl p-4 text-sm text-[#a66a3f] font-semibold">
+            Please contact café staff if you need assistance.
           </div>
         </div>
       </div>
@@ -670,7 +729,6 @@ const CustomerMenu = () => {
 
   return (
     <div className="min-h-screen bg-[#f7f3ed] text-[#35251e] pb-24 sm:pb-0">
-
       {/* Header */}
       <header className="sticky top-0 z-30 bg-[#fffaf3]/95 backdrop-blur-md border-b border-[#eadfd3] shadow-sm">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4">
@@ -707,7 +765,8 @@ const CustomerMenu = () => {
 
               <button
                 onClick={() => setShowCart(true)}
-                className={`relative ${primaryButton} px-4 py-3 flex items-center gap-2 shadow-md active:scale-95`}
+                disabled={sessionExpired}
+                className={`relative ${primaryButton} px-4 py-3 flex items-center gap-2 shadow-md active:scale-95 disabled:opacity-50`}
               >
                 <ShoppingCart className="w-5 h-5" />
                 <span className="hidden sm:inline">Your Cart</span>
@@ -746,7 +805,8 @@ const CustomerMenu = () => {
                 </h3>
 
                 <p className="text-sm text-green-700 mt-1">
-                  Your order has been received. Follow its live progress in the Your Orders section on this page.
+                  Your order has been received. Follow its live progress in
+                  the Your Orders section on this page.
                 </p>
 
                 {lastOrderId && (
@@ -768,17 +828,13 @@ const CustomerMenu = () => {
         )}
       </AnimatePresence>
 
-      {/* =========================================
-          LIVE CUSTOMER ORDER TRACKING
-      ========================================= */}
-
+      {/* Live customer order tracking */}
       {trackedOrders.length > 0 && (
         <section
           id="your-orders"
           className="max-w-7xl mx-auto px-4 sm:px-6 pt-7"
         >
           <div className="bg-white rounded-3xl border border-[#eadfd3] shadow-sm p-5 sm:p-7">
-
             <div className="flex items-center justify-between gap-3 mb-6">
               <div>
                 <p className="text-xs uppercase tracking-[2px] font-bold text-[#a66a3f]">
@@ -800,7 +856,7 @@ const CustomerMenu = () => {
             </div>
 
             <div className="space-y-5">
-              {[...trackedOrders].reverse().map((trackingToken, index) => {
+              {[...trackedOrders].reverse().map((trackingToken) => {
                 const order = liveOrderStatuses[trackingToken];
                 const status = order?.status || "Pending";
                 const currentStep = getOrderStep(status);
@@ -847,9 +903,7 @@ const CustomerMenu = () => {
                         )}
 
                         <button
-                          onClick={() =>
-                            removeTrackedOrder(trackingToken)
-                          }
+                          onClick={() => removeTrackedOrder(trackingToken)}
                           title="Remove from tracking list"
                           aria-label="Remove order from tracking list"
                           className="w-8 h-8 flex items-center justify-center rounded-lg text-[#a89585] hover:bg-red-50 hover:text-red-600 transition"
@@ -876,12 +930,12 @@ const CustomerMenu = () => {
                         </div>
 
                         <p className="text-sm mt-2">
-                          This order has been cancelled. Please contact the café staff if you need assistance.
+                          This order has been cancelled. Please contact the
+                          café staff if you need assistance.
                         </p>
                       </div>
                     ) : (
                       <>
-                        {/* Order progress */}
                         <div className="relative mt-2">
                           <div className="absolute left-[12.5%] right-[12.5%] top-5 h-1 bg-[#eee3d8] rounded-full" />
 
@@ -901,8 +955,7 @@ const CustomerMenu = () => {
                               const completed =
                                 currentStep >= 0 &&
                                 stepIndex <= currentStep;
-                              const active =
-                                stepIndex === currentStep;
+                              const active = stepIndex === currentStep;
 
                               return (
                                 <div
@@ -911,8 +964,8 @@ const CustomerMenu = () => {
                                 >
                                   <div
                                     className={`w-10 h-10 rounded-full flex items-center justify-center border-4 border-white transition-all duration-300 ${completed
-                                        ? "bg-[#a66a3f] text-white shadow-md"
-                                        : "bg-[#f0e5d9] text-[#a89585]"
+                                      ? "bg-[#a66a3f] text-white shadow-md"
+                                      : "bg-[#f0e5d9] text-[#a89585]"
                                       } ${active
                                         ? "ring-4 ring-[#a66a3f]/20 scale-110"
                                         : ""
@@ -927,10 +980,10 @@ const CustomerMenu = () => {
 
                                   <p
                                     className={`text-[10px] sm:text-xs mt-2 font-bold ${active
-                                        ? "text-[#a66a3f]"
-                                        : completed
-                                          ? "text-[#68452f]"
-                                          : "text-[#a89585]"
+                                      ? "text-[#a66a3f]"
+                                      : completed
+                                        ? "text-[#68452f]"
+                                        : "text-[#a89585]"
                                       }`}
                                   >
                                     {step.label}
@@ -967,7 +1020,7 @@ const CustomerMenu = () => {
         </section>
       )}
 
-      {/* Menu Intro */}
+      {/* Menu intro */}
       <section className="bg-[#35251e] text-white relative overflow-hidden mt-7">
         <div className="absolute -right-20 -top-24 w-72 h-72 border border-white/10 rounded-full" />
         <div className="absolute -right-8 -top-12 w-48 h-48 border border-white/10 rounded-full" />
@@ -999,7 +1052,6 @@ const CustomerMenu = () => {
       </section>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-9 sm:py-12 pb-8">
-
         {/* Filters */}
         <div className="bg-white rounded-2xl border border-[#eadfd3] shadow-sm p-4 sm:p-6 mb-9">
           <div className="flex items-center gap-2 mb-5">
@@ -1078,7 +1130,6 @@ const CustomerMenu = () => {
           </span>
         </div>
 
-        {/* Menu loading */}
         {menuLoading && (
           <div className="py-16 text-center">
             <div className="w-10 h-10 border-4 border-[#e8d9ca] border-t-[#a66a3f] rounded-full animate-spin mx-auto mb-4" />
@@ -1089,7 +1140,6 @@ const CustomerMenu = () => {
           </div>
         )}
 
-        {/* Menu cards */}
         {!menuLoading && (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
             {filteredMenu.map((item, index) => (
@@ -1145,7 +1195,8 @@ const CustomerMenu = () => {
                     {getItemQuantity(item.id) === 0 ? (
                       <button
                         onClick={() => addToCart(item)}
-                        className={`${primaryButton} px-5 py-3 flex items-center justify-center gap-2 text-sm shadow-sm active:scale-95`}
+                        disabled={sessionExpired}
+                        className={`${primaryButton} px-5 py-3 flex items-center justify-center gap-2 text-sm shadow-sm active:scale-95 disabled:opacity-50`}
                       >
                         <Plus className="w-4 h-4" />
                         Add
@@ -1185,7 +1236,6 @@ const CustomerMenu = () => {
           </div>
         )}
 
-        {/* Empty menu */}
         {!menuLoading && filteredMenu.length === 0 && (
           <div className="bg-white rounded-2xl border border-[#eadfd3] p-10 text-center mt-6">
             <div className="w-16 h-16 rounded-full bg-[#f7f3ed] flex items-center justify-center mx-auto mb-4">
@@ -1229,7 +1279,8 @@ const CustomerMenu = () => {
           >
             <button
               onClick={() => setShowCart(true)}
-              className="w-full bg-[#35251e] hover:bg-[#4a3025] text-white rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 shadow-lg active:scale-[0.99] transition"
+              disabled={sessionExpired}
+              className="w-full bg-[#35251e] hover:bg-[#4a3025] text-white rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 shadow-lg active:scale-[0.99] transition disabled:opacity-50"
             >
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center relative">
@@ -1434,7 +1485,8 @@ const CustomerMenu = () => {
                       setShowCart(false);
                       setShowCheckout(true);
                     }}
-                    className={`${primaryButton} w-full py-4 flex items-center justify-center gap-2`}
+                    disabled={sessionExpired}
+                    className={`${primaryButton} w-full py-4 flex items-center justify-center gap-2 disabled:opacity-50`}
                   >
                     Proceed to Checkout
                     <ChevronRight className="w-5 h-5" />
@@ -1607,6 +1659,7 @@ const CustomerMenu = () => {
                   onClick={placeOrder}
                   disabled={
                     placingOrder ||
+                    sessionExpired ||
                     !customerInfo.name.trim() ||
                     cart.length === 0
                   }

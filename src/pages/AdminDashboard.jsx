@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { db, app, auth } from "../firebaseConfig";
+
 import {
   collection,
   doc,
@@ -12,27 +13,23 @@ import {
   serverTimestamp,
   setDoc,
   getDoc,
+  getDocs,
   writeBatch,
   runTransaction,
 } from "firebase/firestore";
+
 import {
   createUserWithEmailAndPassword,
   getAuth,
   signOut,
   onAuthStateChanged,
 } from "firebase/auth";
+
 import { initializeApp, deleteApp } from "firebase/app";
-import {
-  getStorage,
-  ref,
-  uploadBytesResumable,
-  getDownloadURL,
-} from "firebase/storage";
 import { generateOrderBillPDF } from "../utils/pdf";
 import QRCodeGenerator from "../components/QRCodeGenerator";
 
 const FINAL_STATUSES = ["Completed", "Cancelled"];
-
 const TABLES = ["T1", "T2", "T3", "T4", "T5"];
 
 export default function AdminDashboard() {
@@ -58,16 +55,11 @@ export default function AdminDashboard() {
     available: true,
   });
 
-  const [imageUploading, setImageUploading] = useState(false);
-  const imageInputRef = useRef(null);
-
-  // Filters
   const [filterTable, setFilterTable] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
   const [filterFrom, setFilterFrom] = useState("");
   const [filterTo, setFilterTo] = useState("");
 
-  // Settings
   const [settings, setSettings] = useState({
     taxPercent: 5,
     restaurantName: "Smart Café",
@@ -80,7 +72,6 @@ export default function AdminDashboard() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [isEditingSettings, setIsEditingSettings] = useState(false);
 
-  // Staff
   const [staffForm, setStaffForm] = useState({
     email: "",
     password: "",
@@ -88,25 +79,21 @@ export default function AdminDashboard() {
     name: "",
   });
 
-  // Reports
   const [reportRange, setReportRange] = useState({
     from: "",
     to: "",
   });
 
-  // Notifications
   const [notification, setNotification] = useState("");
+  const [selectedOrders, setSelectedOrders] = useState(new Set());
+
+  const [closingSessionId, setClosingSessionId] = useState(null);
+  const [startingTable, setStartingTable] = useState(null);
+
   const lastOrderIdsRef = useRef(null);
   const notificationTimerRef = useRef(null);
   const editingSettingsRef = useRef(false);
 
-  // Bulk delete
-  const [selectedOrders, setSelectedOrders] = useState(new Set());
-
-  // Session closing
-  const [closingSessionId, setClosingSessionId] = useState(null);
-
-  // Firestore collections
   const ordersCol = useMemo(() => collection(db, "orders"), []);
   const menuCol = useMemo(() => collection(db, "menu"), []);
   const settingsDocRef = useMemo(() => doc(db, "settings", "app"), []);
@@ -121,7 +108,7 @@ export default function AdminDashboard() {
   }, [isEditingSettings]);
 
   // --------------------------------------------------
-  // AUTHENTICATION AND ADMIN AUTHORIZATION
+  // AUTHENTICATION
   // --------------------------------------------------
 
   useEffect(() => {
@@ -143,9 +130,8 @@ export default function AdminDashboard() {
 
         const data = staffSnap.exists() ? staffSnap.data() : {};
         const role = String(data.role || "").toLowerCase();
-        const isAdmin = role === "admin" || data.isAdmin === true;
 
-        if (!isAdmin) {
+        if (role !== "admin" && data.isAdmin !== true) {
           setAuthorized(false);
           navigate("/", { replace: true });
           return;
@@ -371,7 +357,7 @@ export default function AdminDashboard() {
   };
 
   // --------------------------------------------------
-  // ORDER DATE
+  // DATE HELPERS
   // --------------------------------------------------
 
   const getOrderDate = (order) => {
@@ -401,9 +387,11 @@ export default function AdminDashboard() {
       session.sessionId
     );
 
-    const allFinalized = sessionOrders.every((order) =>
-      FINAL_STATUSES.includes(order.status)
-    );
+    const allFinalized =
+      sessionOrders.length > 0 &&
+      sessionOrders.every((order) =>
+        FINAL_STATUSES.includes(order.status)
+      );
 
     return {
       orders: sessionOrders,
@@ -413,18 +401,109 @@ export default function AdminDashboard() {
     };
   };
 
-  const activeTableSessions = useMemo(() => {
-    return tableSessions
-      .filter((session) => session.active === true)
-      .sort((a, b) =>
-        String(a.tableNumber || a.id).localeCompare(
-          String(b.tableNumber || b.id)
-        )
-      );
-  }, [tableSessions]);
+  const activeTableSessions = useMemo(
+    () =>
+      tableSessions
+        .filter((session) => session.active === true)
+        .sort((a, b) =>
+          String(a.tableNumber || a.id).localeCompare(
+            String(b.tableNumber || b.id)
+          )
+        ),
+    [tableSessions]
+  );
+
+  const getActiveSessionForTable = (tableNumber) =>
+    activeTableSessions.find(
+      (session) =>
+        (session.tableNumber || session.id) === tableNumber
+    );
 
   // --------------------------------------------------
-  // CLOSE TABLE SESSION
+  // START TABLE SESSION
+  // --------------------------------------------------
+
+  const handleStartTableSession = async (tableNumber) => {
+    if (getActiveSessionForTable(tableNumber)) {
+      alert(`${tableNumber} already has an active session.`);
+      return;
+    }
+
+    setStartingTable(tableNumber);
+
+    try {
+      // Find the existing permanent QR token for this table.
+      const tokenSnapshot = await getDocs(
+        collection(db, "tableTokens")
+      );
+
+      const matchingToken = tokenSnapshot.docs.find((tokenDoc) => {
+        const data = tokenDoc.data();
+
+        return (
+          data.tableNumber === tableNumber &&
+          data.active !== false
+        );
+      });
+
+      if (!matchingToken) {
+        throw new Error(
+          `No active QR token was found for ${tableNumber}. Generate its permanent QR code first.`
+        );
+      }
+
+      const tableToken = matchingToken.id;
+      const sessionRef = doc(db, "tableSessions", tableNumber);
+
+      const sessionId =
+        typeof crypto !== "undefined" &&
+          typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+      await runTransaction(db, async (transaction) => {
+        const existingSessionSnap = await transaction.get(sessionRef);
+
+        if (
+          existingSessionSnap.exists() &&
+          existingSessionSnap.data().active === true
+        ) {
+          throw new Error(
+            `${tableNumber} already has an active session.`
+          );
+        }
+
+        transaction.set(sessionRef, {
+          tableNumber,
+          tableToken,
+          sessionId,
+          active: true,
+          startedAt: serverTimestamp(),
+          closedAt: null,
+          paymentStatus: "unpaid",
+          paidAt: null,
+          createdBy: auth.currentUser?.uid || null,
+        });
+      });
+
+      await logActivity("table_session_started", {
+        tableNumber,
+        sessionId,
+      });
+
+      alert(
+        `Session started for ${tableNumber}.\nCustomers can now scan its QR code and place orders.`
+      );
+    } catch (error) {
+      console.error("Could not start table session:", error);
+      alert(error.message || "Could not start table session.");
+    } finally {
+      setStartingTable(null);
+    }
+  };
+
+  // --------------------------------------------------
+  // MARK AS PAID AND CLOSE SESSION
   // --------------------------------------------------
 
   const handleCloseTableSession = async (session) => {
@@ -438,24 +517,35 @@ export default function AdminDashboard() {
 
     const sessionOrders = getOrdersForSession(tableNumber, sessionId);
 
+    if (sessionOrders.length === 0) {
+      alert("There are no orders in this session.");
+      return;
+    }
+
     const unfinishedOrders = sessionOrders.filter(
       (order) => !FINAL_STATUSES.includes(order.status)
     );
 
     if (unfinishedOrders.length > 0) {
       alert(
-        `Cannot close ${tableNumber}. There are ${unfinishedOrders.length} unfinished order(s) in this session. Complete or cancel them first.`
+        `Cannot close ${tableNumber}. There are ${unfinishedOrders.length} unfinished order(s). Complete or cancel them first.`
       );
       return;
     }
 
-    if (
-      !confirm(
-        `Close the active session for ${tableNumber}?\n\nOrders in this session: ${sessionOrders.length}\n\nThe next customer order will start a new session.`
-      )
-    ) {
-      return;
-    }
+    const combinedBill = getSessionBill(sessionOrders[0]);
+    const payableAmount = combinedBill
+      ? Number(combinedBill.total || 0)
+      : 0;
+
+    const confirmationMessage =
+      payableAmount > 0
+        ? `Confirm that payment of ₹${payableAmount.toFixed(
+          2
+        )} has actually been received for ${tableNumber}?\n\nThis will mark the session as PAID and close it.`
+        : `There is no payable completed order in this session.\n\nClose ${tableNumber} without recording payment?`;
+
+    if (!confirm(confirmationMessage)) return;
 
     setClosingSessionId(sessionId);
 
@@ -481,20 +571,102 @@ export default function AdminDashboard() {
           );
         }
 
+        // Re-read the latest order records before closing.
+        const latestOrders = [];
+
+        for (const order of sessionOrders) {
+          const orderRef = doc(db, "orders", order.id);
+          const orderSnap = await transaction.get(orderRef);
+
+          if (!orderSnap.exists()) {
+            throw new Error(
+              `Order ${order.id} no longer exists. Refresh the dashboard.`
+            );
+          }
+
+          latestOrders.push({
+            id: orderSnap.id,
+            ...orderSnap.data(),
+          });
+        }
+
+        const unfinishedLatest = latestOrders.filter(
+          (order) => !FINAL_STATUSES.includes(order.status)
+        );
+
+        if (unfinishedLatest.length > 0) {
+          throw new Error(
+            "An order is no longer finalized. Refresh and complete all orders first."
+          );
+        }
+
+        const latestBillableOrders = latestOrders.filter(
+          (order) => order.status === "Completed"
+        );
+
+        let latestTotal = 0;
+
+        latestBillableOrders.forEach((order) => {
+          const items = Array.isArray(order.items) ? order.items : [];
+
+          const subtotal = Number.isFinite(Number(order.subtotal))
+            ? Number(order.subtotal)
+            : items.reduce(
+              (sum, item) =>
+                sum +
+                Number(item?.price || 0) *
+                Number(item?.quantity || 1),
+              0
+            );
+
+          const tax = Number.isFinite(Number(order.tax))
+            ? Number(order.tax)
+            : subtotal *
+            (Number(order.taxPercent ?? settings.taxPercent ?? 0) /
+              100);
+
+          const total = Number.isFinite(Number(order.total))
+            ? Number(order.total)
+            : subtotal + tax;
+
+          latestTotal += total;
+        });
+
+        if (
+          latestTotal > 0 &&
+          Math.abs(latestTotal - payableAmount) > 0.01
+        ) {
+          throw new Error(
+            "The bill changed while you were confirming payment. Refresh and generate the combined bill again."
+          );
+        }
+
         transaction.update(sessionRef, {
           active: false,
           closedAt: serverTimestamp(),
+          paymentStatus:
+            latestTotal > 0 ? "paid" : "not_required",
+          paidAt: latestTotal > 0 ? serverTimestamp() : null,
+          paidAmount: latestTotal,
+          closedBy: auth.currentUser?.uid || null,
         });
       });
 
-      await logActivity("table_session_closed", {
+      await logActivity("table_session_paid_and_closed", {
         tableNumber,
         sessionId,
         orderCount: sessionOrders.length,
+        paidAmount: payableAmount,
+        paymentStatus:
+          payableAmount > 0 ? "paid" : "not_required",
       });
 
       alert(
-        `Session for ${tableNumber} closed successfully. The next customer order will create a new session.`
+        payableAmount > 0
+          ? `${tableNumber} marked as PAID and session closed successfully.\nAmount: ₹${payableAmount.toFixed(
+            2
+          )}`
+          : `${tableNumber} session closed. No payment was required.`
       );
     } catch (error) {
       console.error("Failed to close table session:", error);
@@ -521,19 +693,16 @@ export default function AdminDashboard() {
       const orderData = orderSnap.data();
       const trackingToken = orderData.trackingToken;
 
-      if (!trackingToken) {
-        throw new Error(
-          "This order has no tracking token. Customer live tracking cannot be updated."
-        );
-      }
-
-      const statusRef = doc(db, "orderStatus", trackingToken);
-      const statusSnap = await transaction.get(statusRef);
-
       transaction.update(orderRef, {
         status: newStatus,
         updatedAt: serverTimestamp(),
       });
+
+      // Legacy orders without a tracking token can still be updated.
+      if (!trackingToken) return;
+
+      const statusRef = doc(db, "orderStatus", trackingToken);
+      const statusSnap = await transaction.get(statusRef);
 
       if (statusSnap.exists()) {
         transaction.update(statusRef, {
@@ -563,10 +732,7 @@ export default function AdminDashboard() {
       });
     } catch (error) {
       console.error("Failed to update order status:", error);
-
-      alert(
-        error.message || "Could not update order status. Try again."
-      );
+      alert(error.message || "Could not update order status.");
     }
   };
 
@@ -576,18 +742,15 @@ export default function AdminDashboard() {
     try {
       await updateOrderAndPublicStatus(orderId, "Cancelled");
 
-      await logActivity("order_cancel", {
-        orderId,
-      });
+      await logActivity("order_cancel", { orderId });
     } catch (error) {
       console.error("Failed to cancel order:", error);
-
       alert(error.message || "Could not cancel order.");
     }
   };
 
   // --------------------------------------------------
-  // DELETE ORDER AND ITS PUBLIC STATUS DOCUMENT
+  // DELETE ORDERS
   // --------------------------------------------------
 
   const deleteOrderAndPublicStatus = async (orderId) => {
@@ -642,13 +805,13 @@ export default function AdminDashboard() {
     });
 
     if (deletableOrders.length === 0) {
-      alert("No cancelled or completed orders selected for deletion.");
+      alert("No completed or cancelled orders selected.");
       return;
     }
 
     if (
       !confirm(
-        `Delete ${deletableOrders.length} cancelled/completed orders permanently? This action cannot be undone.`
+        `Delete ${deletableOrders.length} selected orders permanently?`
       )
     ) {
       return;
@@ -657,16 +820,13 @@ export default function AdminDashboard() {
     try {
       for (const orderId of deletableOrders) {
         await deleteOrderAndPublicStatus(orderId);
-
-        await logActivity("order_bulk_delete", {
-          orderId,
-        });
+        await logActivity("order_bulk_delete", { orderId });
       }
 
       setSelectedOrders(new Set());
       alert(`Successfully deleted ${deletableOrders.length} orders.`);
     } catch (error) {
-      console.error("Failed to bulk delete orders:", error);
+      console.error("Bulk delete failed:", error);
       alert(error.message || "Could not delete some orders.");
     }
   };
@@ -777,7 +937,7 @@ export default function AdminDashboard() {
       closeModal();
     } catch (error) {
       console.error("Failed to save menu item:", error);
-      alert(error.message || "Could not save item. Try again.");
+      alert(error.message || "Could not save item.");
     }
   };
 
@@ -789,78 +949,7 @@ export default function AdminDashboard() {
       await logActivity("menu_delete", { id });
     } catch (error) {
       console.error("Failed to delete menu item:", error);
-      alert("Could not delete item. Try again.");
-    }
-  };
-
-  // --------------------------------------------------
-  // IMAGE UPLOAD
-  // --------------------------------------------------
-
-  const handleImageUpload = async (file) => {
-    if (!file) return "";
-
-    try {
-      const storage = getStorage(app);
-
-      const safeFileName = file.name.replace(
-        /[^a-zA-Z0-9._-]/g,
-        "_"
-      );
-
-      const fileRef = ref(
-        storage,
-        `menu/${Date.now()}_${safeFileName}`
-      );
-
-      const uploadTask = uploadBytesResumable(fileRef, file, {
-        contentType: file.type,
-      });
-
-      const downloadURL = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          uploadTask.cancel();
-          reject(
-            new Error(
-              "Upload timed out. Check your connection and Firebase Storage."
-            )
-          );
-        }, 60000);
-
-        uploadTask.on(
-          "state_changed",
-          (snapshot) => {
-            const progress = Math.round(
-              (snapshot.bytesTransferred / snapshot.totalBytes) * 100
-            );
-
-            console.log(`Image upload: ${progress}%`);
-          },
-          (error) => {
-            clearTimeout(timeout);
-            reject(error);
-          },
-          async () => {
-            clearTimeout(timeout);
-
-            try {
-              const url = await getDownloadURL(
-                uploadTask.snapshot.ref
-              );
-
-              resolve(url);
-            } catch (error) {
-              reject(error);
-            }
-          }
-        );
-      });
-
-      return downloadURL;
-    } catch (error) {
-      console.error("Firebase image upload error:", error);
-      alert(`Image upload failed: ${error.code || error.message}`);
-      return "";
+      alert("Could not delete item.");
     }
   };
 
@@ -911,7 +1000,7 @@ export default function AdminDashboard() {
       setIsEditingSettings(false);
       editingSettingsRef.current = false;
 
-      alert("Settings saved successfully!");
+      alert("Settings saved successfully.");
     } catch (error) {
       console.error("Failed to save settings:", error);
       alert(error.message || "Could not save settings.");
@@ -945,9 +1034,10 @@ export default function AdminDashboard() {
     let secondaryApp = null;
 
     try {
-      const secondaryAppName = `staffCreator-${Date.now()}`;
-
-      secondaryApp = initializeApp(app.options, secondaryAppName);
+      secondaryApp = initializeApp(
+        app.options,
+        `staffCreator-${Date.now()}`
+      );
 
       const secondaryAuth = getAuth(secondaryApp);
 
@@ -996,10 +1086,7 @@ export default function AdminDashboard() {
         try {
           await deleteApp(secondaryApp);
         } catch (error) {
-          console.warn(
-            "Could not clean up secondary Firebase app:",
-            error
-          );
+          console.warn("Secondary app cleanup failed:", error);
         }
       }
     }
@@ -1013,7 +1100,7 @@ export default function AdminDashboard() {
 
     if (
       !confirm(
-        `Remove ${staffEmail} from the staff list? Their Firestore staff access will be removed.`
+        `Remove ${staffEmail} from the staff list?`
       )
     ) {
       return;
@@ -1028,7 +1115,7 @@ export default function AdminDashboard() {
       });
 
       alert(
-        "Staff profile removed. The Firebase Authentication account still exists and must be deleted separately using a trusted backend or Firebase Console."
+        "Staff profile removed. Their Firebase Authentication account still exists and must be deleted separately using a trusted backend or Firebase Console."
       );
     } catch (error) {
       console.error("Failed to delete staff:", error);
@@ -1085,10 +1172,10 @@ export default function AdminDashboard() {
     const items = Array.isArray(order.items) ? order.items : [];
 
     const calculatedSubtotal = items.reduce((sum, item) => {
-      const price = Number(item?.price || 0);
-      const quantity = Number(item?.quantity || 1);
-
-      return sum + price * quantity;
+      return (
+        sum +
+        Number(item?.price || 0) * Number(item?.quantity || 1)
+      );
     }, 0);
 
     const subtotal = Number.isFinite(Number(order.subtotal))
@@ -1108,22 +1195,15 @@ export default function AdminDashboard() {
       ? Number(order.total)
       : subtotal + tax;
 
-    return {
-      subtotal,
-      tax,
-      total,
-      taxPercent,
-    };
+    return { subtotal, tax, total, taxPercent };
   };
 
   // --------------------------------------------------
-  // COMBINED BILL BY TABLE SESSION
+  // COMBINED SESSION BILL
   // --------------------------------------------------
 
   const getSessionKey = (order) => {
-    if (!order.sessionId) {
-      return `legacy-${order.id}`;
-    }
+    if (!order.sessionId) return `legacy-${order.id}`;
 
     return `session-${order.tableNumber || "unknown"}-${order.sessionId}`;
   };
@@ -1193,7 +1273,8 @@ export default function AdminDashboard() {
       ...firstOrder,
       id: sessionOrders[0].id,
       sessionId: order.sessionId || null,
-      tableNumber: order.tableNumber || firstOrder.tableNumber || "",
+      tableNumber:
+        order.tableNumber || firstOrder.tableNumber || "",
       customerName: firstOrder.customerName || "",
       customerPhone:
         firstOrder.customerPhone || firstOrder.phone || "",
@@ -1220,7 +1301,7 @@ export default function AdminDashboard() {
 
       if (!combinedBill) {
         alert(
-          "The combined bill is not ready. Complete or cancel all orders in this table session first."
+          "The combined bill is not ready. Complete or cancel all orders in this session first."
         );
         return;
       }
@@ -1352,8 +1433,9 @@ export default function AdminDashboard() {
     (order) => !FINAL_STATUSES.includes(order.status)
   );
 
+  // Revenue counts completed orders only, not pending or cancelled ones.
   const todayRevenue = todayOrders
-    .filter((order) => order.status !== "Cancelled")
+    .filter((order) => order.status === "Completed")
     .reduce((sum, order) => sum + computeBill(order).total, 0);
 
   const tabs = [
@@ -1395,7 +1477,9 @@ export default function AdminDashboard() {
         {/* WELCOME BANNER */}
         <section className="cafe-hero">
           <div className="cafe-hero-content">
-            <span className="cafe-eyebrow">YOUR CAFÉ AT A GLANCE</span>
+            <span className="cafe-eyebrow">
+              YOUR CAFÉ AT A GLANCE
+            </span>
             <h2>Good business starts with a great brew.</h2>
             <p>
               Manage your orders, menu, team and daily performance from
@@ -1454,7 +1538,7 @@ export default function AdminDashboard() {
             <div>
               <p>Today's Revenue</p>
               <h3>₹{todayRevenue.toFixed(2)}</h3>
-              <span>Excluding cancelled orders</span>
+              <span>Completed orders only</span>
             </div>
           </div>
 
@@ -1497,7 +1581,9 @@ export default function AdminDashboard() {
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.2 }}
           >
-            {/* ORDERS */}
+            {/* ==========================================
+                ORDERS TAB
+            ========================================== */}
             {activeTab === "orders" && (
               <section className="cafe-panel">
                 <div className="cafe-section-heading">
@@ -1516,17 +1602,17 @@ export default function AdminDashboard() {
                   </span>
                 </div>
 
-                {/* ACTIVE TABLE SESSIONS */}
+                {/* TABLE SESSION MANAGEMENT */}
                 <div className="cafe-session-management">
                   <div className="cafe-section-heading">
                     <div>
                       <span className="cafe-eyebrow">
                         TABLE MANAGEMENT
                       </span>
-                      <h2>Active Table Sessions</h2>
+                      <h2>Table Sessions</h2>
                       <p>
-                        Close a table session after all its orders are
-                        completed or cancelled.
+                        Start a session before customers scan the QR
+                        code. Mark payment and close it after billing.
                       </p>
                     </div>
 
@@ -1535,6 +1621,55 @@ export default function AdminDashboard() {
                     </span>
                   </div>
 
+                  {/* START SESSION BUTTONS */}
+                  <div className="cafe-session-grid">
+                    {TABLES.map((tableNumber) => {
+                      const activeSession =
+                        getActiveSessionForTable(tableNumber);
+
+                      if (activeSession) return null;
+
+                      return (
+                        <div
+                          key={tableNumber}
+                          className="cafe-session-card"
+                        >
+                          <div className="cafe-session-card-top">
+                            <div>
+                              <span className="cafe-eyebrow">
+                                TABLE
+                              </span>
+                              <h3>{tableNumber}</h3>
+                            </div>
+
+                            <span className="cafe-session-hint">
+                              Closed
+                            </span>
+                          </div>
+
+                          <p className="cafe-session-hint">
+                            No active customer session. Start one to
+                            allow ordering through this table's QR code.
+                          </p>
+
+                          <button
+                            type="button"
+                            disabled={startingTable === tableNumber}
+                            onClick={() =>
+                              handleStartTableSession(tableNumber)
+                            }
+                            className="cafe-primary-button"
+                          >
+                            {startingTable === tableNumber
+                              ? "Starting..."
+                              : "Start Table Session"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* ACTIVE SESSION CARDS */}
                   <div className="cafe-session-grid">
                     {activeTableSessions.map((session) => {
                       const tableNumber =
@@ -1545,6 +1680,11 @@ export default function AdminDashboard() {
 
                       const isClosing =
                         closingSessionId === session.sessionId;
+
+                      const bill =
+                        sessionState.orders.length > 0
+                          ? getSessionBill(sessionState.orders[0])
+                          : null;
 
                       return (
                         <div
@@ -1598,8 +1738,7 @@ export default function AdminDashboard() {
 
                           {sessionState.orderCount === 0 ? (
                             <p className="cafe-session-hint">
-                              No orders have been placed in this
-                              session.
+                              No orders have been placed in this session.
                             </p>
                           ) : sessionState.allFinalized ? (
                             <p className="cafe-session-ready">
@@ -1616,7 +1755,24 @@ export default function AdminDashboard() {
                                 ).length
                               }{" "}
                               unfinished order(s). Complete or cancel
-                              them before closing.
+                              them before billing.
+                            </p>
+                          )}
+
+                          {bill && (
+                            <div className="cafe-session-details">
+                              <div>
+                                <span>Combined bill</span>
+                                <strong>
+                                  ₹{Number(bill.total).toFixed(2)}
+                                </strong>
+                              </div>
+                            </div>
+                          )}
+
+                          {session.paymentStatus === "paid" && (
+                            <p className="cafe-session-ready">
+                              Payment recorded for this session.
                             </p>
                           )}
 
@@ -1631,26 +1787,29 @@ export default function AdminDashboard() {
                             className="cafe-session-close-button"
                           >
                             {isClosing
-                              ? "Closing Session..."
-                              : "Close Table Session"}
+                              ? "Processing..."
+                              : bill
+                                ? "Mark as Paid & Close Session"
+                                : "Close Session (No Payment)"}
                           </button>
                         </div>
                       );
                     })}
-
-                    {activeTableSessions.length === 0 && (
-                      <div className="cafe-empty cafe-session-empty">
-                        <div>🍽️</div>
-                        <strong>No active table sessions</strong>
-                        <p>
-                          Active table sessions will appear here when
-                          customers place orders.
-                        </p>
-                      </div>
-                    )}
                   </div>
+
+                  {activeTableSessions.length === 0 && (
+                    <div className="cafe-empty cafe-session-empty">
+                      <div>🍽️</div>
+                      <strong>No active table sessions</strong>
+                      <p>
+                        Start a session for a table above before
+                        customers place orders.
+                      </p>
+                    </div>
+                  )}
                 </div>
 
+                {/* FILTERS */}
                 <div className="cafe-filter-grid">
                   <input
                     value={filterTable}
@@ -1726,6 +1885,7 @@ export default function AdminDashboard() {
                   </button>
                 </div>
 
+                {/* ORDERS TABLE */}
                 <div className="cafe-table-wrap">
                   <table className="cafe-table">
                     <thead>
@@ -1774,6 +1934,7 @@ export default function AdminDashboard() {
                           computeBill(order);
 
                         const combinedBill = getSessionBill(order);
+
                         const showCombinedBill =
                           isSessionBillRepresentative(order) &&
                           combinedBill !== null;
@@ -1920,7 +2081,9 @@ export default function AdminDashboard() {
               </section>
             )}
 
-            {/* MENU */}
+            {/* ==========================================
+                MENU TAB
+            ========================================== */}
             {activeTab === "menu" && (
               <section className="cafe-panel">
                 <div className="cafe-section-heading">
@@ -1996,9 +2159,7 @@ export default function AdminDashboard() {
                             </button>
 
                             <button
-                              onClick={() =>
-                                handleDeleteItem(item.id)
-                              }
+                              onClick={() => handleDeleteItem(item.id)}
                               className="cafe-small-danger"
                             >
                               Delete
@@ -2027,7 +2188,9 @@ export default function AdminDashboard() {
               </section>
             )}
 
-            {/* SETTINGS */}
+            {/* ==========================================
+                SETTINGS TAB
+            ========================================== */}
             {activeTab === "settings" && (
               <section className="cafe-panel">
                 <div className="cafe-section-heading">
@@ -2162,7 +2325,9 @@ export default function AdminDashboard() {
               </section>
             )}
 
-            {/* REPORTS */}
+            {/* ==========================================
+                REPORTS TAB
+            ========================================== */}
             {activeTab === "reports" && (
               <section className="cafe-panel">
                 <div className="cafe-section-heading">
@@ -2245,17 +2410,20 @@ export default function AdminDashboard() {
                   <div>
                     <strong>Combined PDF Bills</strong>
                     <p>
-                      One combined bill appears beside the first order in
-                      a table session after all orders in that session
-                      are completed or cancelled. Cancelled orders are
-                      excluded from the bill.
+                      Generate one combined bill after all orders in a
+                      table session are completed or cancelled.
+                      Cancelled orders are excluded from the bill.
+                      After receiving payment, use Mark as Paid & Close
+                      Session in Table Management.
                     </p>
                   </div>
                 </div>
               </section>
             )}
 
-            {/* STAFF */}
+            {/* ==========================================
+                STAFF TAB
+            ========================================== */}
             {activeTab === "staff" && (
               <section className="cafe-panel">
                 <div className="cafe-section-heading">
@@ -2723,16 +2891,10 @@ export default function AdminDashboard() {
 
                   <button
                     type="submit"
-                    disabled={imageUploading}
                     className="cafe-modal-submit"
                   >
-                    {imageUploading
-                      ? "Uploading image..."
-                      : editingItem
-                        ? "Save Changes"
-                        : "Add Menu Item"}
-
-                    {!imageUploading && <span>→</span>}
+                    {editingItem ? "Save Changes" : "Add Menu Item"}
+                    <span>→</span>
                   </button>
                 </div>
               </form>
