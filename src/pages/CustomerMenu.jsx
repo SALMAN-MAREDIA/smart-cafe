@@ -141,7 +141,7 @@ const CustomerMenu = () => {
       .join("");
   };
 
-  // Validate the permanent QR token and require an active staff-created session.
+  // Validate permanent QR token and staff-created active session.
   useEffect(() => {
     let cancelled = false;
     let unsubscribeSession = null;
@@ -202,6 +202,8 @@ const CustomerMenu = () => {
         const storageKey = `cafeSession:${tableToken}`;
         const savedSessionId = sessionStorage.getItem(storageKey);
 
+        // Prevent an already-open tab from silently switching to
+        // a new table session after its previous session was closed.
         if (savedSessionId && savedSessionId !== currentSessionId) {
           setAccessError(
             "Your previous table session has ended. Please contact café staff."
@@ -218,7 +220,6 @@ const CustomerMenu = () => {
         setSessionId(currentSessionId);
         setAccessError("");
 
-        // Monitor the active session for closure or replacement.
         unsubscribeSession = onSnapshot(
           sessionRef,
           (snapshot) => {
@@ -328,7 +329,7 @@ const CustomerMenu = () => {
     }
   }, [trackedOrders, trackingStorageKey]);
 
-  // Listen to each customer's individual order status in real time.
+  // Listen to each customer's individual order status.
   useEffect(() => {
     if (!tableNumber || trackedOrders.length === 0) return;
 
@@ -479,8 +480,8 @@ const CustomerMenu = () => {
     };
   };
 
-  // Place an order only inside the existing active session.
-  // Never create or reactivate a session from the customer page.
+  // Place an order only inside an existing active session.
+  // The customer page must never create or reactivate a session.
   const placeOrder = async () => {
     if (
       !tableNumber ||
@@ -525,6 +526,7 @@ const CustomerMenu = () => {
       const sessionRef = doc(db, "tableSessions", tableNumber);
 
       await runTransaction(db, async (transaction) => {
+        // Verify the active session inside the transaction.
         const sessionSnap = await transaction.get(sessionRef);
 
         if (!sessionSnap.exists()) {
@@ -567,11 +569,13 @@ const CustomerMenu = () => {
 
         transaction.set(orderRef, orderData);
 
+        // IMPORTANT:
+        // These fields exactly match your Firestore orderStatus rules.
+        // Do not add sessionId here.
         transaction.set(statusRef, {
           trackingToken,
           orderId: orderRef.id,
           tableNumber,
-          sessionId,
           status: "Pending",
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
@@ -603,17 +607,23 @@ const CustomerMenu = () => {
     } catch (error) {
       console.error("Error placing order:", error);
 
-      if (
-        error.message === "TABLE_SESSION_EXPIRED" ||
-        error.code === "permission-denied"
-      ) {
+      if (error.message === "TABLE_SESSION_EXPIRED") {
         setSessionExpired(true);
         setCart([]);
         setShowCart(false);
         setShowCheckout(false);
 
         alert(
-          "Your table session has ended or is no longer valid. Please contact café staff."
+          "Your table session has ended. Please contact café staff."
+        );
+      } else if (error.code === "permission-denied") {
+        console.error(
+          "Firestore rejected the order. Check the orders and orderStatus rules.",
+          error
+        );
+
+        alert(
+          "Order permission denied by Firebase. Please contact café staff."
         );
       } else {
         alert(
@@ -964,8 +974,8 @@ const CustomerMenu = () => {
                                 >
                                   <div
                                     className={`w-10 h-10 rounded-full flex items-center justify-center border-4 border-white transition-all duration-300 ${completed
-                                      ? "bg-[#a66a3f] text-white shadow-md"
-                                      : "bg-[#f0e5d9] text-[#a89585]"
+                                        ? "bg-[#a66a3f] text-white shadow-md"
+                                        : "bg-[#f0e5d9] text-[#a89585]"
                                       } ${active
                                         ? "ring-4 ring-[#a66a3f]/20 scale-110"
                                         : ""
@@ -980,10 +990,10 @@ const CustomerMenu = () => {
 
                                   <p
                                     className={`text-[10px] sm:text-xs mt-2 font-bold ${active
-                                      ? "text-[#a66a3f]"
-                                      : completed
-                                        ? "text-[#68452f]"
-                                        : "text-[#a89585]"
+                                        ? "text-[#a66a3f]"
+                                        : completed
+                                          ? "text-[#68452f]"
+                                          : "text-[#a89585]"
                                       }`}
                                   >
                                     {step.label}
