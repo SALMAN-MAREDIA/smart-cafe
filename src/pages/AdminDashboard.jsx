@@ -515,6 +515,7 @@ export default function AdminDashboard() {
     }
   };
 
+
   // --------------------------------------------------
   // MARK AS PAID AND CLOSE SESSION
   // --------------------------------------------------
@@ -697,6 +698,7 @@ export default function AdminDashboard() {
     const orderRef = doc(db, "orders", orderId);
 
     await runTransaction(db, async (transaction) => {
+      // 1. Read the order first.
       const orderSnap = await transaction.get(orderRef);
 
       if (!orderSnap.exists()) {
@@ -706,31 +708,37 @@ export default function AdminDashboard() {
       const orderData = orderSnap.data();
       const trackingToken = orderData.trackingToken;
 
+      // 2. Read the public status document BEFORE writing anything.
+      let statusRef = null;
+      let statusSnap = null;
+
+      if (trackingToken) {
+        statusRef = doc(db, "orderStatus", trackingToken);
+        statusSnap = await transaction.get(statusRef);
+      }
+
+      // 3. All reads are now complete. Perform writes.
       transaction.update(orderRef, {
         status: newStatus,
         updatedAt: serverTimestamp(),
       });
 
-      // Legacy orders without a tracking token can still be updated.
-      if (!trackingToken) return;
-
-      const statusRef = doc(db, "orderStatus", trackingToken);
-      const statusSnap = await transaction.get(statusRef);
-
-      if (statusSnap.exists()) {
-        transaction.update(statusRef, {
-          status: newStatus,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        transaction.set(statusRef, {
-          trackingToken,
-          orderId,
-          tableNumber: orderData.tableNumber || "",
-          status: newStatus,
-          createdAt: orderData.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      if (trackingToken && statusRef) {
+        if (statusSnap.exists()) {
+          transaction.update(statusRef, {
+            status: newStatus,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          transaction.set(statusRef, {
+            trackingToken,
+            orderId,
+            tableNumber: orderData.tableNumber || "",
+            status: newStatus,
+            createdAt: orderData.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     });
   };
