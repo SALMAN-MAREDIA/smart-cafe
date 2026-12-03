@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -8,7 +7,8 @@ import {
   onSnapshot,
   serverTimestamp,
   addDoc,
-  getDoc
+  getDoc,
+  writeBatch
 } from "firebase/firestore";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { db, auth } from "../firebaseConfig";
@@ -438,7 +438,7 @@ const StaffDashboard = () => {
   };
 
   // --------------------------------------------------
-  // UPDATE INDIVIDUAL ORDER
+  // UPDATE INDIVIDUAL ORDER AND CUSTOMER TRACKING
   // --------------------------------------------------
 
   const updateOrderStatus = async (orderId, newStatus) => {
@@ -461,15 +461,42 @@ const StaffDashboard = () => {
       return;
     }
 
+    // Do not allow changing an already completed/cancelled order.
+    if (FINAL_STATUSES.includes(order.status)) {
+      alert("This order is already finalized.");
+      return;
+    }
+
     try {
+      const batch = writeBatch(db);
+
       const orderRef = doc(db, "orders", orderId);
 
-      // Only update the individual order.
-      // Do not close or modify its table session.
-      await updateDoc(orderRef, {
+      batch.update(orderRef, {
         status: newStatus,
         updatedAt: serverTimestamp()
       });
+
+      // Update the public tracking document too.
+      // Legacy orders without a trackingToken are still updated.
+      if (order.trackingToken) {
+        const trackingRef = doc(
+          db,
+          "orderStatus",
+          order.trackingToken
+        );
+
+        const trackingSnapshot = await getDoc(trackingRef);
+
+        if (trackingSnapshot.exists()) {
+          batch.update(trackingRef, {
+            status: newStatus,
+            updatedAt: serverTimestamp()
+          });
+        }
+      }
+
+      await batch.commit();
 
       await logActivity(
         newStatus === "Cancelled"
@@ -478,7 +505,8 @@ const StaffDashboard = () => {
         {
           orderId,
           newStatus,
-          previousStatus: order.status
+          previousStatus: order.status,
+          tableNumber: order.tableNumber || null
         }
       );
 
@@ -494,8 +522,9 @@ const StaffDashboard = () => {
       }
     } catch (error) {
       console.error("Error updating order:", error);
+
       alert(
-        "Failed to update order. Check your Firestore rules."
+        `Failed to update order: ${error.message || "Check Firestore permissions."}`
       );
     }
   };
@@ -508,6 +537,20 @@ const StaffDashboard = () => {
   };
 
   const handleCancelOrder = async (orderId) => {
+    const order = orders.find(
+      (item) => item.id === orderId
+    );
+
+    if (!order) {
+      alert("Order not found.");
+      return;
+    }
+
+    if (FINAL_STATUSES.includes(order.status)) {
+      alert("This order is already finalized.");
+      return;
+    }
+
     if (
       !window.confirm(
         "Are you sure you want to cancel this order?"
