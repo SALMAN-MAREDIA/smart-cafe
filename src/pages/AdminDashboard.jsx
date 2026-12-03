@@ -423,7 +423,13 @@ export default function AdminDashboard() {
   // START TABLE SESSION
   // --------------------------------------------------
 
+
   const handleStartTableSession = async (tableNumber) => {
+    if (!auth.currentUser) {
+      alert("Please log in as admin first.");
+      return;
+    }
+
     if (getActiveSessionForTable(tableNumber)) {
       alert(`${tableNumber} already has an active session.`);
       return;
@@ -432,7 +438,7 @@ export default function AdminDashboard() {
     setStartingTable(tableNumber);
 
     try {
-      // Find the existing permanent QR token for this table.
+      // Find the existing permanent QR token.
       const tokenSnapshot = await getDocs(
         collection(db, "tableTokens")
       );
@@ -442,13 +448,13 @@ export default function AdminDashboard() {
 
         return (
           data.tableNumber === tableNumber &&
-          data.active !== false
+          data.active === true
         );
       });
 
       if (!matchingToken) {
         throw new Error(
-          `No active QR token was found for ${tableNumber}. Generate its permanent QR code first.`
+          `No active QR token found for ${tableNumber}. Generate its permanent QR code first.`
         );
       }
 
@@ -473,17 +479,20 @@ export default function AdminDashboard() {
           );
         }
 
-        transaction.set(sessionRef, {
+        const sessionData = {
+          sessionId,
           tableNumber,
           tableToken,
-          sessionId,
           active: true,
           startedAt: serverTimestamp(),
           closedAt: null,
-          paymentStatus: "unpaid",
-          paidAt: null,
-          createdBy: auth.currentUser?.uid || null,
-        });
+        };
+
+        if (existingSessionSnap.exists()) {
+          transaction.update(sessionRef, sessionData);
+        } else {
+          transaction.set(sessionRef, sessionData);
+        }
       });
 
       await logActivity("table_session_started", {
@@ -492,11 +501,15 @@ export default function AdminDashboard() {
       });
 
       alert(
-        `Session started for ${tableNumber}.\nCustomers can now scan its QR code and place orders.`
+        `Session started successfully for ${tableNumber}.\nCustomers can now scan the QR code and place orders.`
       );
     } catch (error) {
       console.error("Could not start table session:", error);
-      alert(error.message || "Could not start table session.");
+
+      alert(
+        error.message ||
+        "Could not start table session. Check Firestore permissions."
+      );
     } finally {
       setStartingTable(null);
     }
